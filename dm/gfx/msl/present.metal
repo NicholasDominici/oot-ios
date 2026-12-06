@@ -9,9 +9,9 @@
 using namespace metal;
 struct V { float4 p [[position]]; float2 uv; };
 vertex V vs(uint id [[vertex_id]]) { float2 uv = float2((id << 1) & 2, id & 2); V o; o.p = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1); o.uv = uv; return o; }
-// 16 floats (nvn_mtl.m present_uniforms): the crop's rectangle and its clamped edges in texture coordinates; BT.2446's terms for the peak L_HDR in nits (mtld3d hdr_uniforms:
-// L_HDR, p_hdr = 1 + 32 (L_HDR / 10000)^(1/2.4), log2 p_hdr, 1 / (p_hdr - 1)); x: the paper white W in nits, which both HDR routes divide by, then spare
-struct Crop { float4 rect; float4 edge; float4 itm; float4 pq; };
+// 24 floats (nvn_mtl.m present_uniforms): the crop's rectangle and its clamped edges in texture coordinates; BT.2446's terms for the peak L_HDR in nits (mtld3d hdr_uniforms:
+// L_HDR, p_hdr = 1 + 32 (L_HDR / 10000)^(1/2.4), log2 p_hdr, 1 / (p_hdr - 1)); x: the paper white W in nits, which both HDR routes divide by, then spare; brect + fx for save-state load ripple
+struct Crop { float4 rect; float4 edge; float4 itm; float4 pq; float4 brect; float4 fx; };
 // Minification: texels per pixel the filter widens to at most (smaller pictures alias a little again). A radius-1 tent
 // spans at most 2 * 3 = 6 texels an axis (3 bilinear fetches, 9 in 2D; at most 4 in 2D up to 2:1).
 constant float MINIFY_SCALE_MAX = 3;
@@ -70,7 +70,67 @@ static float4 src_sample(V in, texture2d<float> t, sampler s, constant Crop& c) 
     if (wy.z > 0.0) sum += wy.z * sample_row(t, s, px, wx, py.z);
     return float4(sum.rgb, 1.0);
 }
-fragment float4 fs(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant Crop& c [[buffer(0)]]) { return src_sample(in, t, s, c); }
+static float3 siri_palette(float a) {
+    float3 c = 0.52 + 0.48 * cos(6.2831853 * (a + float3(0.00, 0.28, 0.58)));
+    return pow(clamp(c, 0.0, 1.0), float3(0.85));
+}
+static float4 ss_ripple_sample(V in, texture2d<float> t, texture2d<float> prevT, sampler s, constant Crop& c) {
+    float prog = c.fx.x;
+    if (prog <= 0.0001 || prog >= 0.9999) { return src_sample(in, t, s, c); }
+    float aspect = max(c.fx.y, 0.5);
+    float hasPrev = c.fx.z;
+    float2 p = in.uv - float2(0.5, 0.5);
+    float2 pa = float2(p.x * aspect, p.y);
+    float dist = length(pa);
+    float maxR = length(float2(0.5 * aspect, 0.5));
+    float2 dir = (dist > 1e-4) ? (pa / dist) : float2(0.0, 0.0);
+    float2 dirUV = float2(dir.x / aspect, dir.y);
+    float ease = 1.0 - pow(1.0 - prog, 2.35);
+    float waveR = ease * (maxR + 0.32);
+    float rel = dist - waveR;
+    float envFront = exp(-(rel * rel) / 0.016);
+    float behindMask = smoothstep(0.04, -0.04, rel) * exp(-max(-rel, 0.0) * 3.4);
+    float decay = smoothstep(1.0, 0.10, prog);
+    float env = (envFront * 0.95 + behindMask * 0.55) * decay;
+    float phase = rel * 38.0;
+    float slope = cos(phase) * env;
+    float wobble = sin(dist * 26.0 - prog * 24.0) * exp(-dist * 1.4) * (1.0 - prog) * (1.0 - prog) * 0.30;
+    float disp = (slope * 0.036 + wobble * 0.014);
+    float borderSafe = smoothstep(0.0, 0.06, min(min(in.uv.x, 1.0 - in.uv.x), min(in.uv.y, 1.0 - in.uv.y)));
+    float2 offR = dirUV * (disp * 1.32) * borderSafe;
+    float2 offG = dirUV * (disp * 1.00) * borderSafe;
+    float2 offB = dirUV * (disp * 0.68) * borderSafe;
+    float2 uR = clamp((in.uv + offR) * c.rect.zw + c.rect.xy, c.edge.xy, c.edge.zw);
+    float2 uG = clamp((in.uv + offG) * c.rect.zw + c.rect.xy, c.edge.xy, c.edge.zw);
+    float2 uB = clamp((in.uv + offB) * c.rect.zw + c.rect.xy, c.edge.xy, c.edge.zw);
+    float3 afterCol = float3(t.sample(s, uR).r, t.sample(s, uG).g, t.sample(s, uB).b);
+    float3 col = afterCol;
+    if (hasPrev > 0.5) {
+        float2 bmin = min(c.brect.xy, c.brect.xy + c.brect.zw) + float2(0.001);
+        float2 bmax = max(c.brect.xy, c.brect.xy + c.brect.zw) - float2(0.001);
+        float2 pR = clamp((in.uv + offR * 1.15) * c.brect.zw + c.brect.xy, bmin, bmax);
+        float2 pG = clamp((in.uv + offG * 1.15) * c.brect.zw + c.brect.xy, bmin, bmax);
+        float2 pB = clamp((in.uv + offB * 1.15) * c.brect.zw + c.brect.xy, bmin, bmax);
+        float3 beforeCol = float3(prevT.sample(s, pR).r, prevT.sample(s, pG).g, prevT.sample(s, pB).b);
+        float reveal = smoothstep(waveR + 0.085, waveR - 0.065, dist);
+        col = mix(beforeCol, afterCol, reveal);
+    }
+    float ang = atan2(pa.y, pa.x) / 6.2831853;
+    float3 siriWave = siri_palette(ang * 1.35 + prog * 1.10 - dist * 0.45);
+    float crest = pow(abs(slope), 1.35) * smoothstep(0.0, 0.14, prog);
+    col = mix(col, 1.0 - (1.0 - col) * (1.0 - siriWave * 0.72), clamp(crest * 0.62, 0.0, 0.58));
+    float2 eDist = min(in.uv, 1.0 - in.uv);
+    float edgeProx = min(eDist.x * aspect, eDist.y);
+    float edgePulse = sin(prog * 3.14159265) * smoothstep(1.0, 0.18, prog);
+    float innerGlow = exp(-edgeProx * 12.5) * 0.52 * edgePulse;
+    float rimGlow   = exp(-edgeProx * 38.0) * 0.78 * edgePulse;
+    float3 siriEdge = siri_palette(ang * 1.15 - prog * 1.35 + sin(ang * 12.566 + prog * 6.0) * 0.06);
+    float glowW = clamp(innerGlow + rimGlow, 0.0, 0.82);
+    col = mix(col, 1.0 - (1.0 - col) * (1.0 - siriEdge), glowW * 0.68);
+    col += siriEdge * (rimGlow * 0.26);
+    return float4(clamp(col, 0.0, 1.0), 1.0);
+}
+fragment float4 fs(V in [[stage_in]], texture2d<float> t [[texture(0)]], texture2d<float> prevT [[texture(1)]], sampler s [[sampler(0)]], constant Crop& c [[buffer(0)]]) { return ss_ripple_sample(in, t, prevT, s, c); }
 
 // BT.2446-A's SDR white is L_SDR = 100 nits (input 1.0)
 constant float P_SDR = 5.6969577f;   // 1 + 32 * (L_SDR / 10000)^(1/2.4)
@@ -110,8 +170,8 @@ static float bt2446_a(float y_sdr, float4 u) {
 // primary can leave the gamut and is clipped at 0. The matrices assume BT.709 primaries, which the HDR layer (kCGColorSpaceExtendedLinearSRGB) shows as the SDR layer (kCGColorSpaceSRGB) shows its bytes. Alpha is 1:
 // the Switch's scan-out ignores the window's alpha. The numbers behind ITM_SMOOTH and the ranges: docs/reference/rendering.md, HDR output
 constant float ITM_SMOOTH = 0.12f;   // ln luminance: under the smallest gap of Method A over SDR at L_HDR 1000 for an 8-bit grey code (0.134 at code 1; wider above 1000)
-fragment float4 fs_hdr_itm(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant Crop& c [[buffer(0)]]) {
-    float3 lin = srgb_eotf(saturate(src_sample(in, t, s, c).rgb));
+fragment float4 fs_hdr_itm(V in [[stage_in]], texture2d<float> t [[texture(0)]], texture2d<float> prevT [[texture(1)]], sampler s [[sampler(0)]], constant Crop& c [[buffer(0)]]) {
+    float3 lin = srgb_eotf(saturate(ss_ripple_sample(in, t, prevT, s, c).rgb));
     float w = c.pq.x, y = max(dot(lin, float3(0.2126f, 0.7152f, 0.0722f)), 1e-20f), ys = y * w, ya = max(bt2446_a(y, c.itm), 1e-30f);
     float k = clamp(c.itm.x / w - 1.0f, 0.0f, ITM_SMOOTH), a = log(ys), b = log(ya);
     if (b <= a - k) return float4(lin, 1);
@@ -122,9 +182,9 @@ fragment float4 fs_hdr_itm(V in [[stage_in]], texture2d<float> t [[texture(0)]],
 }
 // The PQ window in linear BT.709 values, which the HDR layer (kCGColorSpaceExtendedLinearSRGB, as for fs_hdr_itm) shows as the SDR present shows its bytes. A colour
 // outside BT.709 keeps its negative values, which the extended colour space shows as the colour the game drew
-fragment float4 fs_pq_linear(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant Crop& c [[buffer(0)]]) {
-    return float4(M_BT2020_TO_BT709 * (pq_eotf(src_sample(in, t, s, c).rgb) / c.pq.x), 1);
+fragment float4 fs_pq_linear(V in [[stage_in]], texture2d<float> t [[texture(0)]], texture2d<float> prevT [[texture(1)]], sampler s [[sampler(0)]], constant Crop& c [[buffer(0)]]) {
+    return float4(M_BT2020_TO_BT709 * (pq_eotf(ss_ripple_sample(in, t, prevT, s, c).rgb) / c.pq.x), 1);
 }
-fragment float4 fs_pq_to_sdr(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant Crop& c [[buffer(0)]]) {
-    return float4(srgb_oetf(saturate(M_BT2020_TO_BT709 * (pq_eotf(src_sample(in, t, s, c).rgb) / c.pq.x))), 1);
+fragment float4 fs_pq_to_sdr(V in [[stage_in]], texture2d<float> t [[texture(0)]], texture2d<float> prevT [[texture(1)]], sampler s [[sampler(0)]], constant Crop& c [[buffer(0)]]) {
+    return float4(srgb_oetf(saturate(M_BT2020_TO_BT709 * (pq_eotf(ss_ripple_sample(in, t, prevT, s, c).rgb) / c.pq.x))), 1);
 }

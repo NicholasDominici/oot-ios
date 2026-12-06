@@ -188,7 +188,7 @@ static unsigned g_vbuf_dirty = 0xffffu;   // vertex stream slots whose vertex-ta
 static void geo_mesh_ft_change(void);   // nvn_geometry.inc
 static uint64_t g_vbuf_resolve, g_vbuf_reuse, g_vbuf_set, g_vbuf_skip, g_vbuf_copies, g_vbuf_copy_bytes;   // copies: vertex streams at addresses not 4-byte aligned (vbuf_unaligned)
 static id<MTL4ArgumentTable> g_present_args;
-enum { PRESENT_UNIFORMS = 16 };   // floats of the present pass's constants (present.metal Crop: crop rectangle, edges, BT.2446 terms, paper white; present_uniforms)
+enum { PRESENT_UNIFORMS = 24 };   // floats of the present pass's constants (present.metal Crop: crop rectangle, edges, BT.2446 terms, paper white, save-state ripple; present_uniforms)
 static id<MTLBuffer> g_present_uv[6];
 static uint64_t g_present_alloc_fence[6];
 // Under g_pq_mu: per present allocator, the newest ticket its commit feedback reported done on the GPU. present_now resets an allocator only once this reaches the ticket that
@@ -1386,7 +1386,7 @@ static void mtl_init_once(void) {
     g_ot = rec_table([g_dev newArgumentTableWithDescriptor:atd error:&ate]); if (!g_ot) MDIE("failed to create the object argument table: %s", ate.localizedDescription.UTF8String);
     g_up_ct = [g_dev newArgumentTableWithDescriptor:atd error:&ate]; if (!g_up_ct) MDIE("failed to create the upload compute argument table: %s", ate.localizedDescription.UTF8String);
     MTL4ArgumentTableDescriptor *pad = [MTL4ArgumentTableDescriptor new];
-    pad.maxTextureBindCount = 1; pad.maxSamplerStateBindCount = 1; pad.maxBufferBindCount = 1;
+    pad.maxTextureBindCount = 2; pad.maxSamplerStateBindCount = 1; pad.maxBufferBindCount = 1;
     g_present_args = [g_dev newArgumentTableWithDescriptor:pad error:&ate];
     if (!g_present_args) MDIE("failed to create the present argument table: %s", ate.localizedDescription.UTF8String);
     for (int i = 0; i < 3; i++) {
@@ -29136,6 +29136,107 @@ static void hdr_layer_update(MTLPixelFormat src) {
     MLOG("HDR: the layer %s (window format %lu)", want == HDR_LAYER_HDR ? "RGBA16Float, extended range, extended linear sRGB" : "BGRA8, SDR", (unsigned long)src);
     asked = want; front_layer_hdr(want);
 }
+static id<MTLTexture> present_raw_src(id<MTLTexture> src);
+
+static pthread_mutex_t g_ss_fx_mu = PTHREAD_MUTEX_INITIALIZER;
+static __strong id<MTLTexture> g_ss_before_tex;
+static float g_ss_before_rect[4];
+static uint64_t g_ss_ripple_t0;
+static const uint64_t kSsRippleDurNs = 780000000ULL;
+static const uint64_t kSsRippleKeepNs = 200000000ULL;
+
+void mtl_ss_capture_preload_frame(id<MTLTexture> src, const int crop[4]) {
+    if (!src || !g_dev || !g_q || src.width == 0 || src.height == 0) return;
+    id<MTLTexture> raw = present_raw_src(src);
+    if (!raw) return;
+    NSUInteger cx = 0, cy = 0, cw = raw.width, ch = raw.height;
+    if (crop && crop[2] > 0 && crop[3] > 0 &&
+        (uint64_t)crop[0] + crop[2] <= raw.width &&
+        (uint64_t)crop[1] + crop[3] <= raw.height) {
+        cx = (NSUInteger)crop[0]; cy = (NSUInteger)crop[1];
+        cw = (NSUInteger)crop[2]; ch = (NSUInteger)crop[3];
+    }
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:raw.pixelFormat
+                                                                                  width:cw
+                                                                                 height:ch
+                                                                              mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> copy = [g_dev newTextureWithDescriptor:td];
+    if (!copy) return;
+    id<MTLCommandBuffer> cb = [g_q commandBuffer];
+    id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+    [b copyFromTexture:raw
+           sourceSlice:0
+           sourceLevel:0
+          sourceOrigin:MTLOriginMake(cx, cy, 0)
+            sourceSize:MTLSizeMake(cw, ch, 1)
+             toTexture:copy
+      destinationSlice:0
+      destinationLevel:0
+     destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [b endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted) return;
+    res_add(copy);
+    res_commit();
+    float br[4] = { 0.0f, 0.0f, 1.0f, 1.0f };
+    if (atomic_load_explicit(&g_origin_ll, memory_order_relaxed)) { br[1] = 1.0f; br[3] = -1.0f; }
+    pthread_mutex_lock(&g_ss_fx_mu);
+    if (g_ss_before_tex) defer_obj_release(g_ss_before_tex);
+    g_ss_before_tex = copy;
+    memcpy(g_ss_before_rect, br, sizeof br);
+    pthread_mutex_unlock(&g_ss_fx_mu);
+}
+
+void mtl_ss_trigger_load_ripple(void) {
+    pthread_mutex_lock(&g_ss_fx_mu);
+    g_ss_ripple_t0 = now_ns();
+    if (!g_ss_ripple_t0) g_ss_ripple_t0 = 1;
+    pthread_mutex_unlock(&g_ss_fx_mu);
+}
+
+static int mtl_ss_ripple_active(void) {
+    pthread_mutex_lock(&g_ss_fx_mu);
+    uint64_t t0 = g_ss_ripple_t0;
+    pthread_mutex_unlock(&g_ss_fx_mu);
+    if (!t0) return 0;
+    uint64_t now = now_ns();
+    uint64_t dt = now > t0 ? (now - t0) : 0;
+    return dt < kSsRippleDurNs;
+}
+
+static id<MTLTexture> mtl_ss_ripple_params(float out_uv8[8], double aspect) {
+    memset(out_uv8, 0, sizeof(float) * 8);
+    pthread_mutex_lock(&g_ss_fx_mu);
+    uint64_t t0 = g_ss_ripple_t0;
+    if (!t0) {
+        pthread_mutex_unlock(&g_ss_fx_mu);
+        return nil;
+    }
+    uint64_t now = now_ns();
+    uint64_t dt = now > t0 ? (now - t0) : 0;
+    if (dt >= kSsRippleDurNs) {
+        if (dt >= kSsRippleDurNs + kSsRippleKeepNs) {
+            g_ss_ripple_t0 = 0;
+            if (g_ss_before_tex) { defer_obj_release(g_ss_before_tex); g_ss_before_tex = nil; }
+        }
+        pthread_mutex_unlock(&g_ss_fx_mu);
+        return nil;
+    }
+    float prog = (float)dt / (float)kSsRippleDurNs;
+    if (prog < 0.001f) prog = 0.001f;
+    id<MTLTexture> prev = g_ss_before_tex;
+    memcpy(out_uv8, g_ss_before_rect, sizeof(float) * 4);
+    out_uv8[4] = prog;
+    out_uv8[5] = (float)(aspect > 0.2 ? aspect : 16.0 / 9.0);
+    out_uv8[6] = prev ? 1.0f : 0.0f;
+    out_uv8[7] = 0.0f;
+    pthread_mutex_unlock(&g_ss_fx_mu);
+    return prev;
+}
+
 // The present's pipelines, by drawable format and route, made once each and kept (several threads present or capture: the present thread, the display link's, screenshots and
 // whole-window captures); the sampler once
 static pthread_mutex_t g_present_pso_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -29240,7 +29341,8 @@ static int present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTex
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLRenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
     [en setViewport:vp];
-    [en setRenderPipelineState:ps]; [en setFragmentTexture:present_raw_src(src) atIndex:0]; [en setFragmentSamplerState:g_blit_samp atIndex:0];
+    id<MTLTexture> rawSrc = present_raw_src(src);
+    [en setRenderPipelineState:ps]; [en setFragmentTexture:rawSrc atIndex:0]; [en setFragmentTexture:rawSrc atIndex:1]; [en setFragmentSamplerState:g_blit_samp atIndex:0];
     float uv[PRESENT_UNIFORMS]; present_uniforms(uv, src, r, t_present_origin_ll, route);
     [en setFragmentBytes:uv length:sizeof uv atIndex:0];
     [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -29632,7 +29734,8 @@ static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MT
     // The picture fills dst unflipped: MetalFX may write dst itself, as the pass would only copy its output 1:1 (fx_encode). Not on another route: MetalFX scales the window's
     // own (perceptual) values, which the route's pass then decodes, from a scaler output of half floats (an 8-bit one would band the PQ values)
     MTLPixelFormat fx_pf = route == ROUTE_COPY ? dst.pixelFormat : MTLPixelFormatRGBA16Float;
-    id<MTLTexture> tex = present_raw_src(src), up = fx ? fx_encode(fx, cb, tex, r, vp, fx_pf, fx == &g_fx_present, direct_ok && full && !flipped && route == ROUTE_COPY ? dst : nil, &wrote) : nil;
+    int ripple_on = (fx == &g_fx_present) && mtl_ss_ripple_active();
+    id<MTLTexture> tex = present_raw_src(src), up = fx ? fx_encode(fx, cb, tex, r, vp, fx_pf, fx == &g_fx_present, direct_ok && full && !flipped && route == ROUTE_COPY && !ripple_on ? dst : nil, &wrote) : nil;
     if (wrote) return PRESENT_METALFX;
     if (up && fx == &g_fx_present) { static int once; if (!once++)
         MLOG("present upscaling: the present pass draws MetalFX's output into the drawable: %s (drawable %lux%lu format %lu usage %#lx, picture %lux%lu)",
@@ -29647,10 +29750,14 @@ static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MT
     id<MTL4RenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
     if (!en) { MLOG("[RED] failed to create the M4 present render encoder"); return 0; }
     [en barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()];
+    float *uv = uvb.contents;
+    present_uniforms(uv, tex, r, flipped, route);
+    double vp_aspect = (vp.height > 0.0) ? (vp.width / vp.height) : (16.0 / 9.0);
+    id<MTLTexture> prevTex = (fx == &g_fx_present) ? mtl_ss_ripple_params(uv + 16, vp_aspect) : nil;
     [en setArgumentTable:g_present_args atStages:MTLRenderStageFragment];
     [g_present_args setTexture:tex.gpuResourceID atIndex:0];
+    [g_present_args setTexture:(prevTex ? prevTex : tex).gpuResourceID atIndex:1];
     [g_present_args setSamplerState:g_blit_samp.gpuResourceID atIndex:0];
-    present_uniforms(uvb.contents, tex, r, flipped, route);
     at_addr(g_present_args, uvb.gpuAddress, 0, "present table slot", 1);
     [en setViewport:vp]; [en setRenderPipelineState:ps];
     [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];

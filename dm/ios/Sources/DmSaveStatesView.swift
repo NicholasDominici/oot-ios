@@ -57,12 +57,10 @@ private final class SaveStatesStore: ObservableObject {
     @Published var actionSlotId: Int? = nil
     @Published var actionSelection: Int = 0   // 0 = Overwrite, 1 = Delete
 
-    // Save swoop & load ripple animation state
+    // Save swoop animation state
     @Published var hiddenLandingSlot: Int? = nil
     @Published var landedPopSlot: Int? = nil
     var cardFrames: [Int: CGRect] = [:]
-    private var loadOriginInWindow: CGPoint? = nil
-    private var loadPreviewImage: UIImage? = nil
 
     private var timer: Timer?
     private var prevButtons: UInt64 = 0
@@ -320,16 +318,6 @@ private final class SaveStatesStore: ObservableObject {
 
     func load(slot: Int, dismiss: @escaping () -> Void) {
         guard busySlot == nil else { return }
-        if let frame = cardFrames[slot], !frame.isEmpty {
-            loadOriginInWindow = CGPoint(x: frame.midX, y: frame.midY)
-        } else {
-            loadOriginInWindow = nil
-        }
-        if let thumbPath = slots.first(where: { $0.id == slot })?.thumbPath, !thumbPath.isEmpty {
-            loadPreviewImage = UIImage(contentsOfFile: thumbPath)
-        } else {
-            loadPreviewImage = nil
-        }
         busySlot = slot
         statusBanner = nil
         statusError = false
@@ -340,11 +328,8 @@ private final class SaveStatesStore: ObservableObject {
                 self.busySlot = nil
                 if ok {
                     UINotificationFeedbackGenerator().notificationOccurred(.success)
-                    self.playLoadRippleAnimation()
                     dismiss()
                 } else {
-                    self.loadOriginInWindow = nil
-                    self.loadPreviewImage = nil
                     self.statusBanner = msg
                     self.statusError = true
                     UINotificationFeedbackGenerator().notificationOccurred(.error)
@@ -356,8 +341,6 @@ private final class SaveStatesStore: ObservableObject {
         if queued == 0 {
             Unmanaged<CallbackBox>.fromOpaque(ptr).release()
             busySlot = nil
-            loadOriginInWindow = nil
-            loadPreviewImage = nil
             statusBanner = "Saved in an earlier session"
             statusError = true
         }
@@ -480,110 +463,6 @@ private final class SaveStatesStore: ObservableObject {
                 }
             )
         })
-    }
-
-    // Subtle full-screen ripple wave + soft visual shift into the newly restored game state.
-    // Hosted directly on the UIWindow so it flows smoothly across the entire screen as the strip dismisses.
-    private func playLoadRippleAnimation() {
-        guard let win = activeOverlayWindow() else {
-            loadOriginInWindow = nil
-            loadPreviewImage = nil
-            return
-        }
-
-        let winBounds = win.bounds
-        let gameRect = gameViewportRect(in: win)
-        let origin = loadOriginInWindow ?? CGPoint(x: gameRect.midX, y: gameRect.midY)
-        let previewImg = loadPreviewImage
-        loadOriginInWindow = nil
-        loadPreviewImage = nil
-
-        let fxHost = UIView(frame: winBounds)
-        fxHost.isUserInteractionEnabled = false
-        fxHost.backgroundColor = .clear
-        fxHost.clipsToBounds = true
-        win.addSubview(fxHost)
-
-        let dx = max(origin.x, winBounds.width - origin.x)
-        let dy = max(origin.y, winBounds.height - origin.y)
-        let maxR = hypot(dx, dy) * 1.12
-        let easeOut = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.30, 1.0)
-
-        // 1. Subtle shift-over veil over the game viewport: cross-dissolves + settles from a micro-zoom/drift
-        if let previewImg {
-            let veil = UIImageView(frame: gameRect)
-            veil.contentMode = .scaleAspectFill
-            veil.clipsToBounds = true
-            veil.image = previewImg
-            veil.alpha = 0.58
-            veil.transform = CGAffineTransform(scaleX: 1.032, y: 1.032).concatenating(CGAffineTransform(translationX: 0, y: 6.0))
-            fxHost.addSubview(veil)
-
-            let shimmer = UIView(frame: gameRect)
-            shimmer.backgroundColor = UIColor(red: 0.86, green: 0.95, blue: 1.0, alpha: 0.14)
-            shimmer.alpha = 1.0
-            fxHost.addSubview(shimmer)
-
-            UIView.animate(withDuration: 0.40, delay: 0.0, options: .curveEaseOut, animations: {
-                veil.transform = .identity
-                veil.alpha = 0.0
-                shimmer.alpha = 0.0
-            }, completion: { _ in
-                veil.removeFromSuperview()
-                shimmer.removeFromSuperview()
-            })
-        }
-
-        // 2. Two delicate concentric luminous ripple waves sweeping across the entire screen
-        func spawnRing(delay: CFTimeInterval, dur: CFTimeInterval, startW: CGFloat, endW: CGFloat, peakAlpha: CGFloat, tint: UIColor) {
-            let ring = CAShapeLayer()
-            ring.frame = winBounds
-            ring.fillColor = UIColor.clear.cgColor
-            ring.strokeColor = tint.cgColor
-            ring.lineWidth = startW
-            ring.opacity = 0.0
-            ring.shadowColor = tint.cgColor
-            ring.shadowOpacity = 0.55
-            ring.shadowRadius = 14.0
-            ring.shadowOffset = .zero
-
-            let r0 = CGRect(x: origin.x - 16.0, y: origin.y - 16.0, width: 32.0, height: 32.0)
-            let r1 = CGRect(x: origin.x - maxR, y: origin.y - maxR, width: maxR * 2.0, height: maxR * 2.0)
-            let p0 = UIBezierPath(ovalIn: r0).cgPath
-            let p1 = UIBezierPath(ovalIn: r1).cgPath
-            ring.path = p1
-            fxHost.layer.addSublayer(ring)
-
-            let begin = CACurrentMediaTime() + delay
-
-            let pathAnim = CABasicAnimation(keyPath: "path")
-            pathAnim.fromValue = p0
-            pathAnim.toValue = p1
-
-            let widthAnim = CABasicAnimation(keyPath: "lineWidth")
-            widthAnim.fromValue = startW
-            widthAnim.toValue = endW
-
-            let opAnim = CAKeyframeAnimation(keyPath: "opacity")
-            opAnim.values = [0.0, peakAlpha, peakAlpha * 0.65, 0.0]
-            opAnim.keyTimes = [0.0, 0.14, 0.55, 1.0]
-
-            let grp = CAAnimationGroup()
-            grp.animations = [pathAnim, widthAnim, opAnim]
-            grp.duration = dur
-            grp.beginTime = begin
-            grp.timingFunction = easeOut
-            grp.fillMode = .both
-            grp.isRemovedOnCompletion = false
-            ring.add(grp, forKey: "ssRipple")
-        }
-
-        spawnRing(delay: 0.00, dur: 0.58, startW: 30.0, endW: 2.0, peakAlpha: 0.36, tint: UIColor(red: 0.88, green: 0.96, blue: 1.0, alpha: 1.0))
-        spawnRing(delay: 0.08, dur: 0.56, startW: 14.0, endW: 1.0, peakAlpha: 0.22, tint: .white)
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.70) {
-            fxHost.removeFromSuperview()
-        }
     }
 
     func delete(slot: Int) {

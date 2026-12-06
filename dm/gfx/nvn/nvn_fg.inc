@@ -101,7 +101,7 @@ static int fg_scale(id<MTL4CommandBuffer> cb, int k, id<MTLTexture> src, id<MTLT
         if (!g_fg_scale_pso) { RED_ONCE(184, "frame generation: no pipeline to copy at shown size (format %lu): %s", (unsigned long)dst.pixelFormat, e.description.UTF8String); return 0; }
     }
     if (!g_fg_scale_args) {
-        MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxTextureBindCount = 1; ad.maxSamplerStateBindCount = 1; ad.maxBufferBindCount = 1;
+        MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxTextureBindCount = 2; ad.maxSamplerStateBindCount = 1; ad.maxBufferBindCount = 1;
         g_fg_scale_args = [g_dev newArgumentTableWithDescriptor:ad error:&e];
         MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new]; sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear; sd.supportArgumentBuffers = YES;
         g_fg_scale_samp = [g_dev newSamplerStateWithDescriptor:sd];
@@ -122,7 +122,7 @@ static int fg_scale(id<MTL4CommandBuffer> cb, int k, id<MTLTexture> src, id<MTLT
     if (!en) { RED_ONCE(184, "frame generation: no render encoder to copy at shown size"); return 0; }
     [en barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageFragment visibilityOptions:resource_vis()];
     [en setArgumentTable:g_fg_scale_args atStages:MTLRenderStageFragment];
-    [g_fg_scale_args setTexture:src.gpuResourceID atIndex:0]; [g_fg_scale_args setSamplerState:g_fg_scale_samp.gpuResourceID atIndex:0]; [g_fg_scale_args setAddress:g_fg_uv[k].gpuAddress atIndex:0];
+    [g_fg_scale_args setTexture:src.gpuResourceID atIndex:0]; [g_fg_scale_args setTexture:src.gpuResourceID atIndex:1]; [g_fg_scale_args setSamplerState:g_fg_scale_samp.gpuResourceID atIndex:0]; [g_fg_scale_args setAddress:g_fg_uv[k].gpuAddress atIndex:0];
     [en setViewport:(MTLViewport){0, 0, dst.width, dst.height, 0, 1}]; [en setRenderPipelineState:g_fg_scale_pso];
     [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [en barrierAfterStages:MTLStageFragment beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];
