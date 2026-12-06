@@ -1780,11 +1780,33 @@ int dm_audio_ss_save(uint8_t **buf_out, size_t *len_out) {
         for (uint32_t k = 0; k < rn; k++) r->rel[k] = (uint64_t)(uintptr_t)a->rel[(rh + k) & (RELMAX - 1)];
     }
     pthread_mutex_unlock(&g_aos_lock);
-    size_t sz = 4 + (size_t)n * sizeof(ss_aout_rec_t);
+    __attribute__((weak)) extern void dm_audren_ss_save_rev(uint8_t out[544]);
+    __attribute__((weak)) extern int dm_codec_video_ss_save(uint8_t **out_buf, size_t *out_len);
+    uint8_t *cv_buf = NULL; size_t cv_len = 0;
+    if (dm_codec_video_ss_save) dm_codec_video_ss_save(&cv_buf, &cv_len);
+    size_t base_sz = 4 + (size_t)n * sizeof(ss_aout_rec_t);
+    size_t arv_sz = dm_audren_ss_save_rev ? (4 + 544) : 0;
+    size_t cvd_sz = cv_buf ? (8 + cv_len) : 0;
+    size_t sz = base_sz + arv_sz + cvd_sz;
     uint8_t *buf = malloc(sz);
-    if (!buf) return 0;
+    if (!buf) { free(cv_buf); return 0; }
     memcpy(buf, &n, 4);
     if (n) memcpy(buf + 4, recs, (size_t)n * sizeof(ss_aout_rec_t));
+    size_t off = base_sz;
+    if (dm_audren_ss_save_rev) {
+        uint32_t magic = 0x31565241u;   // "ARV1"
+        memcpy(buf + off, &magic, 4);
+        dm_audren_ss_save_rev(buf + off + 4);
+        off += 4 + 544;
+    }
+    if (cv_buf) {
+        uint32_t magic = 0x31445643u;   // "CVD1"
+        uint32_t clen = (uint32_t)cv_len;
+        memcpy(buf + off, &magic, 4);
+        memcpy(buf + off + 4, &clen, 4);
+        if (cv_len) memcpy(buf + off + 8, cv_buf, cv_len);
+        free(cv_buf);
+    }
     *buf_out = buf; *len_out = sz;
     return 1;
 }
@@ -1793,7 +1815,27 @@ int dm_audio_ss_restore(const uint8_t *buf, size_t len) {
     if (!buf || len < 4) return 1;
     uint32_t n = 0;
     memcpy(&n, buf, 4);
-    if (n > AOMAX || 4 + (size_t)n * sizeof(ss_aout_rec_t) > len) return 0;
+    size_t base_sz = 4 + (size_t)n * sizeof(ss_aout_rec_t);
+    if (n > AOMAX || base_sz > len) return 0;
+    size_t off = base_sz;
+    __attribute__((weak)) extern void dm_audren_ss_restore_rev(const uint8_t in[544]);
+    if (dm_audren_ss_restore_rev && off + 4 + 544 <= len) {
+        uint32_t magic = 0;
+        memcpy(&magic, buf + off, 4);
+        if (magic == 0x31565241u) {
+            dm_audren_ss_restore_rev(buf + off + 4);
+            off += 4 + 544;
+        }
+    }
+    __attribute__((weak)) extern int dm_codec_video_ss_restore(const uint8_t *cv_buf, size_t cv_len);
+    if (dm_codec_video_ss_restore && off + 8 <= len) {
+        uint32_t magic = 0, clen = 0;
+        memcpy(&magic, buf + off, 4);
+        memcpy(&clen, buf + off + 4, 4);
+        if (magic == 0x31445643u && off + 8 + clen <= len) {
+            dm_codec_video_ss_restore(buf + off + 8, clen);
+        }
+    }
     const ss_aout_rec_t *recs = (const ss_aout_rec_t *)(buf + 4);
     for (uint32_t i = 0; i < n; i++) {
         const ss_aout_rec_t *r = &recs[i];

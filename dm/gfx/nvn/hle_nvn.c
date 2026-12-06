@@ -118,6 +118,15 @@ static void *nvn_lookup(const char *name) {
     return NULL;
 }
 
+size_t dm_nvn_enum_host_ptrs(uintptr_t *out, size_t cap) {
+    size_t n = 0;
+    for (unsigned i = 0; i < NVN_NFUNC; i++) {
+        if (n < cap && nvn_thunk[i]) out[n++] = (uintptr_t)nvn_thunk[i];
+        if (n < cap && nvn_thunk_fast[i]) out[n++] = (uintptr_t)nvn_thunk_fast[i];
+    }
+    return n;
+}
+
 // nvnBootstrapLoader is imported by main (defined in sdk); after it is forcibly taken over, the NVN driver in sdk is no longer referenced
 HLE_FORCE("nvnBootstrapLoader", "the NVN graphics API is replaced wholesale with a host null device (Metal behind it); the SDK's NVN driver does not run",
           void *, h_nvnBootstrapLoader, const char *name) { return nvn_lookup(name); }

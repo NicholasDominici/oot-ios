@@ -20,6 +20,7 @@
 // nvnNativeImage to an RGBA texture (hle_nvn.c "Native images"), so a pool whose handle was asked for keeps each picture as RGBA in the pool's own memory, which the texture is made over
 #include "hle.h"
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <sys/mman.h>
 #include "vpx/vpx_decoder.h"
@@ -65,12 +66,30 @@ typedef struct {
     cv_times st, all;                          // decode times of the current run of CV_STAT packets and of the runs before it
 } cv_dec;
 
+#define CV_DEC_TAG  UINT64_C(0x44435644)
+#define CV_POOL_TAG UINT64_C(0x50435644)
+
 static cv_dec *g_cv[16];
+static cv_pool *g_cv_pools[256];   // what a native image handle names (g_cv_mu): (slot + 1) << 8 | picture
 static pthread_mutex_t g_cv_mu = PTHREAD_MUTEX_INITIALIZER;   // lock order: g_cv_mu, then a decoder's mu, then g_spt_mu. A decoder's thread holds its mu while it writes a picture into a buffer
                                                               // (a conversion to RGBA for a native image), so the client's threads take both with dm_host_mutex_lock: waiting, they are blocked
 
-static cv_dec *cv_of(void *t) { cv_dec *d = t ? *(cv_dec **)t : NULL; return d && d->magic == CV_MAGIC ? d : NULL; }
-static cv_pool *pool_of(const void *t) { cv_pool *p = t ? *(cv_pool *const *)t : NULL; return p && p->magic == CV_MAGIC ? p : NULL; }
+static cv_dec *cv_of(void *t) {
+    if (!t) return NULL;
+    uint64_t tok = *(const uint64_t *)t;
+    if ((tok >> 32) != CV_DEC_TAG) return NULL;
+    uint32_t id = (uint32_t)tok;
+    cv_dec *d = (id >= 1 && id <= 16) ? g_cv[id - 1] : NULL;
+    return d && d->magic == CV_MAGIC ? d : NULL;
+}
+static cv_pool *pool_of(const void *t) {
+    if (!t) return NULL;
+    uint64_t tok = *(const uint64_t *)t;
+    if ((tok >> 32) != CV_POOL_TAG) return NULL;
+    uint32_t slot = (uint32_t)tok;
+    cv_pool *p = (slot >= 1 && slot <= 256) ? g_cv_pools[slot - 1] : NULL;
+    return p && p->magic == CV_MAGIC ? p : NULL;
+}
 
 static vpx_image_t *img_copy(const vpx_image_t *im) {   // an owned I420 copy of a libvpx picture (its buffers are reused by the next decode)
     vpx_image_t *c = vpx_img_alloc(NULL, VPX_IMG_FMT_I420, im->d_w, im->d_h, 1);
@@ -181,10 +200,13 @@ HLE_FORCE("_ZN2nn5codec31CalculateDecoderImagePoolBufferEPmS1_RKNS0_27VideoDecod
     *size = native_size(p->w, p->h) * (n ? n : 1); *align = CV_NATIVE_ALIGN;
     return 0;
 }
-static cv_pool *g_cv_pools[256];   // what a native image handle names (g_cv_mu): (slot + 1) << 8 | picture
 static Result cv_pool_init(void *t, void *mem, uint64_t size, const cv_pref *p, uint32_t n) {
     cv_pool *o = calloc(1, sizeof *o); o->magic = CV_MAGIC; o->w = p->w; o->h = p->h; o->fmt = p->fmt; o->count = n ? n : 1; o->img = calloc(o->count, sizeof *o->img); o->mem = mem; o->size = size;
-    *(cv_pool **)t = o;
+    dm_host_mutex_lock(&g_cv_mu);
+    for (int k = 0; k < 256; k++) if (!g_cv_pools[k]) { g_cv_pools[k] = o; o->slot = k + 1; break; }
+    pthread_mutex_unlock(&g_cv_mu);
+    if (!o->slot) { free(o->img); free(o); LOG("[RED] nn::codec: more than 256 image pools"); return CV_R(2004); }
+    *(uint64_t *)t = (CV_POOL_TAG << 32) | (uint64_t)(uint32_t)o->slot;
     static int once; if (!once++) LOG("[codec] image pool %ux%u format %u, tiling or mode %u, %u picture(s): the host keeps the decoded pictures", p->w, p->h, p->fmt, p->mode, o->count);
     return 0;
 }
@@ -306,7 +328,7 @@ static Result cv_dec_init(void *t, int codec, uint16_t w, uint16_t h, uint32_t i
     pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 1 << 20);   // libvpx decodes on it, as on the movie decoder's thread (hle_movie.c)
     if (pthread_create(&d->th, &a, cv_worker, d)) die("nn::codec: cannot start a video decoder's thread");
     pthread_attr_destroy(&a);
-    *(cv_dec **)t = d;
+    *(uint64_t *)t = (CV_DEC_TAG << 32) | (uint64_t)d->id;
     LOG("[codec] %s decoder %u: %ux%u, input format %u, output format %u%s (%s on the host)", k_cv_name[codec], d->id, w, h, in, out,
         d->csd_n ? ", with parameter sets" : "", codec == CV_AV1 ? mav1_backend(d->av1) : codec == CV_H264 ? "VideoToolbox" : "libvpx");
     return 0;
@@ -701,4 +723,209 @@ HLE_FORCE("_ZN2nn6syncpt3sdk21DestroySyncPointEventEPNS1_18SyncPointEventTypeE",
     spt_unarm(e);
     static void (*destroy)(void *); if (!destroy && !(destroy = guest_sym("_ZN2nn2os18DestroySystemEventEPNS0_15SystemEventTypeE"))) die("nn::os::DestroySystemEvent missing");
     destroy(e); SPT(e)->magic = 0;
+}
+
+// ---- Save-state serialization for host video decoders & image pools ----
+typedef struct {
+    uint32_t slot, fmt, count, native;
+    uint16_t w, h;
+    uint64_t mem, size;
+} ss_cv_pool_rec_t;
+
+typedef struct {
+    uint32_t pool_slot, pidx, reg, filled, gen, filled_gen;
+    uint16_t w, h;
+    uint8_t eos, pad[3];
+    int64_t ts;
+} ss_cv_buf_rec_t;
+
+typedef struct {
+    uint32_t id, codec, eos_pending, skip, skip_done;
+    uint16_t w, h;
+    uint64_t event, submits, pictures;
+    uint32_t fhead, fcount, fifo[8];
+    uint32_t phead, pcount, pend[CV_BUFS];
+    uint32_t csd_n;
+    ss_cv_buf_rec_t buf[CV_BUFS];
+} ss_cv_dec_rec_t;
+
+int dm_codec_video_ss_save(uint8_t **out_buf, size_t *out_len) {
+    if (out_buf) *out_buf = NULL;
+    if (out_len) *out_len = 0;
+    dm_host_mutex_lock(&g_cv_mu);
+    uint32_t np = 0, nd = 0;
+    size_t csd_total = 0;
+    for (int k = 0; k < 256; k++) if (g_cv_pools[k]) np++;
+    for (int k = 0; k < 16; k++) if (g_cv[k]) { nd++; csd_total += g_cv[k]->csd_n; }
+    size_t sz = 8 + np * sizeof(ss_cv_pool_rec_t) + nd * sizeof(ss_cv_dec_rec_t) + csd_total + 64 * sizeof(uint64_t);
+    uint8_t *buf = malloc(sz);
+    if (!buf) { pthread_mutex_unlock(&g_cv_mu); return 0; }
+    uint8_t *p = buf;
+    memcpy(p, &np, 4); p += 4;
+    memcpy(p, &nd, 4); p += 4;
+    for (int k = 0; k < 256; k++) {
+        cv_pool *o = g_cv_pools[k];
+        if (!o) continue;
+        ss_cv_pool_rec_t r = {
+            .slot = (uint32_t)o->slot, .fmt = o->fmt, .count = o->count,
+            .native = (uint32_t)atomic_load(&o->native),
+            .w = o->w, .h = o->h,
+            .mem = (uint64_t)(uintptr_t)o->mem, .size = o->size
+        };
+        memcpy(p, &r, sizeof r); p += sizeof r;
+    }
+    for (int k = 0; k < 16; k++) {
+        cv_dec *d = g_cv[k];
+        if (!d) continue;
+        dm_host_mutex_lock(&d->mu);
+        ss_cv_dec_rec_t r;
+        memset(&r, 0, sizeof r);
+        r.id = d->id; r.codec = (uint32_t)d->codec;
+        r.eos_pending = (uint32_t)d->eos_pending;
+        r.w = d->w; r.h = d->h;
+        r.event = (uint64_t)(uintptr_t)d->event; r.submits = d->submits; r.pictures = d->pictures;
+        r.fhead = d->fhead; r.fcount = d->fcount; memcpy(r.fifo, d->fifo, sizeof r.fifo);
+        r.phead = d->phead; r.pcount = d->pcount; memcpy(r.pend, d->pend, sizeof r.pend);
+        r.csd_n = (uint32_t)d->csd_n;
+        for (int i = 0; i < CV_BUFS; i++) {
+            r.buf[i].pool_slot = d->buf[i].pool ? (uint32_t)d->buf[i].pool->slot : 0;
+            r.buf[i].pidx = d->buf[i].pidx;
+            r.buf[i].reg = (uint32_t)d->buf[i].reg;
+            r.buf[i].filled = (uint32_t)d->buf[i].filled;
+            r.buf[i].gen = d->buf[i].gen;
+            r.buf[i].filled_gen = d->buf[i].filled_gen;
+            r.buf[i].w = d->buf[i].w;
+            r.buf[i].h = d->buf[i].h;
+            r.buf[i].eos = d->buf[i].eos;
+            r.buf[i].ts = d->buf[i].ts;
+        }
+        memcpy(p, &r, sizeof r); p += sizeof r;
+        if (d->csd_n && d->csd) { memcpy(p, d->csd, d->csd_n); p += d->csd_n; }
+        pthread_mutex_unlock(&d->mu);
+    }
+    dm_host_mutex_lock(&g_spt_mu);
+    for (int k = 0; k < 64; k++) {
+        uint64_t ev = (uint64_t)(uintptr_t)g_spt[k];
+        memcpy(p, &ev, 8); p += 8;
+    }
+    pthread_mutex_unlock(&g_spt_mu);
+    pthread_mutex_unlock(&g_cv_mu);
+    *out_buf = buf; *out_len = (size_t)(p - buf);
+    return 1;
+}
+
+int dm_codec_video_ss_restore(const uint8_t *buf, size_t len) {
+    if (!buf || len < 8) return 1;
+    const uint8_t *p = buf, *end = buf + len;
+    uint32_t np = 0, nd = 0;
+    memcpy(&np, p, 4); p += 4;
+    memcpy(&nd, p, 4); p += 4;
+    if (np > 256 || nd > 16) return 0;
+
+    cv_dec *old_decs[16] = {0};
+    dm_host_mutex_lock(&g_cv_mu);
+    for (int k = 0; k < 16; k++) {
+        old_decs[k] = g_cv[k];
+        if (old_decs[k]) {
+            g_cv[k] = NULL;
+            dm_host_mutex_lock(&old_decs[k]->mu);
+            old_decs[k]->quit = 1;
+            pthread_cond_signal(&old_decs[k]->work);
+            pthread_mutex_unlock(&old_decs[k]->mu);
+        }
+    }
+    pthread_mutex_unlock(&g_cv_mu);
+    for (int k = 0; k < 16; k++) {
+        cv_dec *d = old_decs[k];
+        if (!d) continue;
+        movie_vt_cancel(&d->vt);
+        dm_host_thread_join(d->th, NULL);
+        dm_movie_stopped(d);
+        if (d->codec != CV_H264 && d->codec != CV_AV1 && d->vpx_ok) vpx_codec_destroy(&d->vpx);
+        if (d->avc) mavc_free(d->avc);
+        if (d->av1) mav1_free(d->av1);
+        for (int i = 0; i < d->nheld; i++) vpx_img_free(d->held[i]);
+        for (uint32_t j = 0; j < d->qcount; j++) free(d->q[(d->qhead + j) % CV_HOLD].data);
+        free(d->csd); d->magic = 0;
+        pthread_cond_destroy(&d->work); pthread_mutex_destroy(&d->mu);
+        free(d);
+    }
+
+    dm_host_mutex_lock(&g_cv_mu);
+    for (int k = 0; k < 256; k++) {
+        cv_pool *o = g_cv_pools[k];
+        if (!o) continue;
+        g_cv_pools[k] = NULL;
+        for (uint32_t i = 0; i < o->count; i++) if (o->img[i]) vpx_img_free(o->img[i]);
+        free(o->img); o->magic = 0; free(o);
+    }
+
+    for (uint32_t i = 0; i < np; i++) {
+        if ((size_t)(end - p) < sizeof(ss_cv_pool_rec_t)) { pthread_mutex_unlock(&g_cv_mu); return 0; }
+        ss_cv_pool_rec_t r; memcpy(&r, p, sizeof r); p += sizeof r;
+        if (r.slot < 1 || r.slot > 256) continue;
+        cv_pool *o = calloc(1, sizeof *o);
+        o->magic = CV_MAGIC; o->w = r.w; o->h = r.h; o->fmt = r.fmt;
+        o->count = r.count ? r.count : 1;
+        o->img = calloc(o->count, sizeof *o->img);
+        o->mem = (uint8_t *)(uintptr_t)r.mem; o->size = r.size;
+        o->slot = (int)r.slot; atomic_store(&o->native, (int)r.native);
+        g_cv_pools[r.slot - 1] = o;
+    }
+
+    for (uint32_t i = 0; i < nd; i++) {
+        if ((size_t)(end - p) < sizeof(ss_cv_dec_rec_t)) { pthread_mutex_unlock(&g_cv_mu); return 0; }
+        ss_cv_dec_rec_t r; memcpy(&r, p, sizeof r); p += sizeof r;
+        if ((size_t)(end - p) < r.csd_n) { pthread_mutex_unlock(&g_cv_mu); return 0; }
+        if (r.id < 1 || r.id > 16) { p += r.csd_n; continue; }
+        cv_dec *d = calloc(1, sizeof *d);
+        d->magic = CV_MAGIC; d->id = r.id; d->codec = (int)r.codec;
+        d->w = r.w; d->h = r.h;
+        d->event = (void *)(uintptr_t)r.event;
+        d->submits = r.submits; d->pictures = r.pictures;
+        d->eos_pending = (int)r.eos_pending;
+        d->fhead = r.fhead % 8; d->fcount = r.fcount <= 8 ? r.fcount : 8;
+        memcpy(d->fifo, r.fifo, sizeof d->fifo);
+        d->phead = r.phead % CV_BUFS; d->pcount = r.pcount <= CV_BUFS ? r.pcount : CV_BUFS;
+        memcpy(d->pend, r.pend, sizeof d->pend);
+        if (r.csd_n && r.csd_n < (1u << 20)) {
+            d->csd = malloc(r.csd_n);
+            if (d->csd) { memcpy(d->csd, p, r.csd_n); d->csd_n = r.csd_n; }
+        }
+        p += r.csd_n;
+        for (int b = 0; b < CV_BUFS; b++) {
+            d->buf[b].pool = (r.buf[b].pool_slot >= 1 && r.buf[b].pool_slot <= 256) ? g_cv_pools[r.buf[b].pool_slot - 1] : NULL;
+            d->buf[b].pidx = r.buf[b].pidx;
+            d->buf[b].reg = (int)r.buf[b].reg;
+            d->buf[b].filled = (int)r.buf[b].filled;
+            d->buf[b].gen = r.buf[b].gen;
+            d->buf[b].filled_gen = r.buf[b].filled_gen;
+            d->buf[b].w = r.buf[b].w;
+            d->buf[b].h = r.buf[b].h;
+            d->buf[b].eos = r.buf[b].eos;
+            d->buf[b].ts = r.buf[b].ts;
+        }
+        pthread_mutex_init(&d->mu, NULL);
+        pthread_cond_init(&d->work, NULL);
+        cv_open(d);
+        pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 1 << 20);
+        if (pthread_create(&d->th, &a, cv_worker, d)) die("nn::codec: cannot restart restored video decoder thread");
+        pthread_attr_destroy(&a);
+        g_cv[r.id - 1] = d;
+        if (d->event) hle_signal_system_event(d->event);
+    }
+
+    dm_host_mutex_lock(&g_spt_mu);
+    for (int k = 0; k < 64; k++) {
+        if ((size_t)(end - p) >= 8) {
+            uint64_t ev = 0; memcpy(&ev, p, 8); p += 8;
+            g_spt[k] = (void *)(uintptr_t)ev;
+        } else {
+            g_spt[k] = NULL;
+        }
+    }
+    pthread_mutex_unlock(&g_spt_mu);
+    pthread_mutex_unlock(&g_cv_mu);
+    if (np || nd) LOG("[codec] savestate: restored %u video decoders, %u image pools", nd, np);
+    return 1;
 }

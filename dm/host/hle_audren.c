@@ -277,11 +277,25 @@ void dm_audren_ss_save(uint64_t *h0, uint64_t *h1, int *open_out) {
 }
 
 void dm_audren_ss_restore(uint64_t h0, uint64_t h1, int was_open) {
-    if (!was_open || !h0) return;
     pthread_mutex_lock(&g_ar_mu);
+    if (!was_open || !h0) {
+        for (int i = 0; i < AR_MAX; i++) {
+            atomic_store(&g_ar[i].open, 0);
+            g_ar[i].handle[0] = NULL;
+            g_ar[i].handle[1] = NULL;
+            g_ar[i].sys = NULL;
+        }
+        pthread_mutex_unlock(&g_ar_mu);
+        return;
+    }
     ar_t *a = NULL;
     for (int i = 0; i < AR_MAX; i++) {
-        if (g_ar[i].handle[0] == (void *)(uintptr_t)h0) { a = &g_ar[i]; break; }
+        if (g_ar[i].handle[0] == (void *)(uintptr_t)h0 && atomic_load(&g_ar[i].open)) { a = &g_ar[i]; break; }
+    }
+    if (!a) {
+        for (int i = 0; i < AR_MAX; i++) {
+            if (g_ar[i].handle[0] && atomic_load(&g_ar[i].open)) { a = &g_ar[i]; break; }
+        }
     }
     if (!a) {
         for (int i = 0; i < AR_MAX; i++) {
@@ -293,14 +307,24 @@ void dm_audren_ss_restore(uint64_t h0, uint64_t h1, int was_open) {
             pthread_cond_init(&a->cv, NULL);
             a->handle[0] = (void *)(uintptr_t)h0;
             a->handle[1] = (void *)(uintptr_t)h1;
+            a->sys = NULL;
             atomic_store(&a->open, 1);
             pthread_mutex_unlock(&g_ar_mu);
             a->render_tt = dm_guest_thread_spawn(render_main, a, 9, 0x10000);
             return;
         }
     } else {
+        for (int i = 0; i < AR_MAX; i++) {
+            if (&g_ar[i] != a && g_ar[i].handle[0]) {
+                atomic_store(&g_ar[i].open, 0);
+                g_ar[i].handle[0] = NULL;
+                g_ar[i].handle[1] = NULL;
+                g_ar[i].sys = NULL;
+            }
+        }
         a->handle[0] = (void *)(uintptr_t)h0;
         a->handle[1] = (void *)(uintptr_t)h1;
+        a->sys = NULL;
         if (!atomic_load(&a->open)) {
             atomic_store(&a->open, 1);
             pthread_mutex_unlock(&g_ar_mu);
@@ -339,6 +363,30 @@ static void *rev_find(void *obj) {
     pthread_mutex_lock(&g_rev_mu); void *ev = NULL;
     for (int i = 0; i < 4 && !ev; i++) if (g_rev[i].obj == obj) ev = g_rev[i].ev;
     pthread_mutex_unlock(&g_rev_mu); return ev;
+}
+size_t dm_audren_enum_host_ptrs(uintptr_t *out, size_t cap) {
+    size_t n = 0;
+    for (int i = 0; i < 4 && n < cap; i++) out[n++] = (uintptr_t)g_rev[i].ev;
+    return n;
+}
+void dm_audren_ss_save_rev(uint8_t out[544]) {
+    pthread_mutex_lock(&g_rev_mu);
+    for (int i = 0; i < 4; i++) {
+        uint64_t obj = (uint64_t)(uintptr_t)g_rev[i].obj;
+        memcpy(out + i * 136, &obj, 8);
+        memcpy(out + i * 136 + 8, g_rev[i].ev, 128);
+    }
+    pthread_mutex_unlock(&g_rev_mu);
+}
+void dm_audren_ss_restore_rev(const uint8_t in[544]) {
+    pthread_mutex_lock(&g_rev_mu);
+    for (int i = 0; i < 4; i++) {
+        uint64_t obj = 0;
+        memcpy(&obj, in + i * 136, 8);
+        g_rev[i].obj = (void *)(uintptr_t)obj;
+        memcpy(g_rev[i].ev, in + i * 136 + 8, 128);
+    }
+    pthread_mutex_unlock(&g_rev_mu);
 }
 static Result ar_open(void **handle, void *ev, const uint8_t *param, void *work, size_t sz, void *ra) {
     static Result (*orig_ev)(void **, void *, const uint8_t *, void *, size_t), (*orig)(void **, const uint8_t *, void *, size_t);

@@ -744,6 +744,13 @@ static void record_host_reloc(uint64_t *slot, uint64_t val) {
 void loader_reapply_host_relocs(void) {
     for (size_t i = 0; i < g_nhost_reloc; i++) *g_host_relocs[i].slot = g_host_relocs[i].val;
 }
+size_t loader_enum_host_ptrs(uintptr_t *out, size_t cap) {
+    size_t n = 0;
+    for (size_t i = 0; i < g_nhost_reloc && n < cap; i++) {
+        if (g_host_relocs[i].val) out[n++] = (uintptr_t)g_host_relocs[i].val;
+    }
+    return n;
+}
 
 // The address a symbol relocation of module m binds to, as Horizon's rtld would with the modules loaded now (forced take-over, then the loaded modules in load order, then HLE / stub).
 // *other: the module's own definition was taken over by an earlier module's; *weak0: an undefined weak symbol nothing defines, bound to 0

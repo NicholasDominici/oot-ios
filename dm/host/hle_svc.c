@@ -1628,6 +1628,62 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
 // ---------- Save state memory span enumeration & SVC mapping snapshot/restore ----------
 #include "hle_savestate.h"
 
+int dm_guest_in_files(void) { return g_gf_n != 0; }
+void dm_svc_ss_mark_file_data(uintptr_t lo, size_t sz, char *vec, size_t pg) {
+    if (!g_gf_n || !g_gf_chunk || !vec || !sz || !pg) return;
+    uintptr_t as_lo = (uintptr_t)g_as, as_hi = as_lo + g_reserve;
+    uintptr_t hi = lo + sz;
+    uintptr_t clo = lo < as_lo ? as_lo : lo;
+    uintptr_t chi = hi > as_hi ? as_hi : hi;
+    if (clo >= chi) return;
+    for (uintptr_t c = clo; c < chi; ) {
+        size_t k = (size_t)(c - as_lo) / g_gf_chunk;
+        if ((int)k >= g_gf_n) k = (size_t)g_gf_n - 1;
+        uintptr_t fbase = as_lo + k * g_gf_chunk;
+        uintptr_t fend = (k == (size_t)g_gf_n - 1) ? as_hi : fbase + g_gf_chunk;
+        uintptr_t ce = chi < fend ? chi : fend;
+        int fd = g_gf_tab[k];
+        off_t fo = (off_t)(c - fbase), fe = (off_t)(ce - fbase);
+        for (off_t d = lseek(fd, fo, SEEK_DATA); d >= 0 && d < fe; ) {
+            off_t h = lseek(fd, d, SEEK_HOLE);
+            if (h < 0 || h > fe) h = fe;
+            for (off_t q = d & ~(off_t)(pg - 1); q < h; q += (off_t)pg) {
+                uintptr_t pa = fbase + (uintptr_t)q;
+                if (pa >= lo && pa < hi) vec[(pa - lo) / pg] |= (char)0x80;
+            }
+            d = (h < fe) ? lseek(fd, h, SEEK_DATA) : -1;
+        }
+        c = ce;
+    }
+}
+void dm_svc_ss_file_nocache(int on) {
+    for (int k = 0; k < g_gf_n; k++) {
+        if (g_gf_tab[k] >= 0) fcntl(g_gf_tab[k], F_NOCACHE, on ? 1 : 0);
+    }
+}
+int dm_svc_ss_pread_file_page(uintptr_t addr, void *dst, size_t pg) {
+    if (!g_gf_n || !g_gf_chunk || !dst || !pg) return 0;
+    uintptr_t as_lo = (uintptr_t)g_as, as_hi = as_lo + g_reserve;
+    if (addr < as_lo || addr + pg > as_hi) return 0;
+    size_t k = (size_t)(addr - as_lo) / g_gf_chunk;
+    if ((int)k >= g_gf_n) k = (size_t)g_gf_n - 1;
+    uintptr_t fbase = as_lo + k * g_gf_chunk;
+    int fd = g_gf_tab[k];
+    if (fd < 0) return 0;
+    return pread(fd, dst, pg, (off_t)(addr - fbase)) == (ssize_t)pg;
+}
+int dm_svc_ss_pwrite_file_page(uintptr_t addr, const void *src, size_t pg) {
+    if (!g_gf_n || !g_gf_chunk || !src || !pg) return 0;
+    uintptr_t as_lo = (uintptr_t)g_as, as_hi = as_lo + g_reserve;
+    if (addr < as_lo || addr + pg > as_hi) return 0;
+    size_t k = (size_t)(addr - as_lo) / g_gf_chunk;
+    if ((int)k >= g_gf_n) k = (size_t)g_gf_n - 1;
+    uintptr_t fbase = as_lo + k * g_gf_chunk;
+    int fd = g_gf_tab[k];
+    if (fd < 0) return 0;
+    return pwrite(fd, src, pg, (off_t)(addr - fbase)) == (ssize_t)pg;
+}
+
 int dm_svc_ss_enum_spans(dm_ss_mem_span_t *out, int max_spans) {
     int n = 0;
     // 1. Loaded module writable data + bss (excluding key_page and read-only/exec sections)
@@ -1652,30 +1708,12 @@ int dm_svc_ss_enum_spans(dm_ss_mem_span_t *out, int max_spans) {
         if (g_map[i].state == PROCESS_MEMORY_STATE) continue;   // code alias
         out[n++] = (dm_ss_mem_span_t){ (uintptr_t)g_map[i].base, (size_t)g_map[i].size, 3 };
     }
-    // 4. Active contiguous runs in g_alias from g_alias_bits (4 KiB Horizon pages)
-    if (g_alias && g_alias_bits) {
-        size_t hw = (size_t)atomic_load(&g_alias_hw);
-        if (hw > g_alias_cap) hw = g_alias_cap;
-        size_t npg = hw >> 12;
-        size_t run_start = 0;
-        int in_run = 0;
-        for (size_t p = 0; p < npg; p++) {
-            int mapped = (int)((atomic_load_explicit(&g_alias_bits[p >> 6], memory_order_relaxed) >> (p & 63)) & 1u);
-            if (mapped && !in_run) { run_start = p; in_run = 1; }
-            else if (!mapped && in_run) {
-                if (n < max_spans) out[n++] = (dm_ss_mem_span_t){ (uintptr_t)(g_alias + (run_start << 12)), (p - run_start) << 12, 4 };
-                in_run = 0;
-            }
-        }
-        if (in_run && n < max_spans) {
-            out[n++] = (dm_ss_mem_span_t){ (uintptr_t)(g_alias + (run_start << 12)), (npg - run_start) << 12, 4 };
-        }
-    }
-    // 5. Fixed-address guest main-thread stack (0x7240000000 on iOS; mincore skips untouched pages)
+    // 4. Fixed-address guest main-thread stack (0x7240000000 on iOS; mincore skips untouched pages)
+    //    Emit before g_alias so fragmented alias runs can never crowd out main stack or TLS arena.
     if (g_main_stack && n < max_spans) {
         out[n++] = (dm_ss_mem_span_t){ (uintptr_t)g_main_stack, MAIN_STACK_SZ, 6 };
     }
-    // 6. Fixed-address guest TLS/TLR + UserExc arena (0x7250000000 on iOS; only up to high-water slot)
+    // 5. Fixed-address guest TLS/TLR + UserExc arena (0x7250000000 on iOS; only up to high-water slot)
     {
         void dm_tls_arena_range(uintptr_t *base, size_t *committed_bytes);
         uintptr_t tb = 0; size_t tsz = 0;
@@ -1683,6 +1721,39 @@ int dm_svc_ss_enum_spans(dm_ss_mem_span_t *out, int max_spans) {
         if (tb && tsz && n < max_spans) {
             out[n++] = (dm_ss_mem_span_t){ tb, tsz, 7 };
         }
+    }
+    // 6. Active contiguous runs in g_alias at host page (16 KiB) granularity from g_alias_bits
+    if (g_alias && g_alias_bits) {
+        size_t pg = (size_t)getpagesize();
+        size_t sub_per_pg = pg >> 12;
+        size_t hw = (size_t)atomic_load(&g_alias_hw);
+        if (hw > g_alias_cap) hw = g_alias_cap;
+        size_t nhp = (hw + pg - 1) / pg;
+        size_t max_p4 = g_alias_cap >> 12;
+        size_t run_start = 0;
+        int in_run = 0;
+        int truncated = 0;
+        for (size_t hp = 0; hp < nhp; hp++) {
+            int mapped = 0;
+            for (size_t s = 0; s < sub_per_pg; s++) {
+                size_t p4 = hp * sub_per_pg + s;
+                if (p4 < max_p4 && ((atomic_load_explicit(&g_alias_bits[p4 >> 6], memory_order_relaxed) >> (p4 & 63)) & 1u)) {
+                    mapped = 1;
+                    break;
+                }
+            }
+            if (mapped && !in_run) { run_start = hp; in_run = 1; }
+            else if (!mapped && in_run) {
+                if (n < max_spans) out[n++] = (dm_ss_mem_span_t){ (uintptr_t)(g_alias + run_start * pg), (hp - run_start) * pg, 4 };
+                else truncated = 1;
+                in_run = 0;
+            }
+        }
+        if (in_run) {
+            if (n < max_spans) out[n++] = (dm_ss_mem_span_t){ (uintptr_t)(g_alias + run_start * pg), (nhp - run_start) * pg, 4 };
+            else truncated = 1;
+        }
+        if (truncated) LOG("[RED] savestate: g_alias span table full (%d spans) — increase SS_MAX_SPANS!", max_spans);
     }
     pthread_mutex_unlock(&g_map_lock);
     return n;

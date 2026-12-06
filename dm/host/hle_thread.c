@@ -109,6 +109,8 @@ typedef struct thr {
     uint32_t ss_w_handles[MAX_SYNC_OBJECTS];
     int ss_in_sig, ss_parked, ss_action, ss_wait_armed, ss_woken_p1;   // ss_action: 0=resume, 1=kill, 2=restore_ctx, 3=restore_wait, 4=unstarted
     uint8_t *ss_tramp_stack;
+    dm_cpu_ctx_t ss_sig_ctx;
+    int ss_sig_ctx_pending;
     dm_ss_thr_snap_t *ss_restore;
 } thr_t;
 static thr_t *g_all;
@@ -527,6 +529,21 @@ static void ss_sig_trampoline(thr_t *t) {
 static void on_pause_sig(int sig, siginfo_t *si, void *uc_) {
     (void)sig; (void)si;
     thr_t *t = pthread_getspecific(g_keythr);
+    if (t && t->ss_sig_ctx_pending) {
+        t->ss_sig_ctx_pending = 0;
+        ucontext_t *uc = uc_;
+        struct __darwin_arm_thread_state64 *wss = &uc->uc_mcontext->__ss;
+        for (int i = 0; i < 29; i++) if (i != 18) wss->__x[i] = t->ss_sig_ctx.x[i];
+        __darwin_arm_thread_state64_set_fp(*wss, t->ss_sig_ctx.x[29]);
+        __darwin_arm_thread_state64_set_lr_fptr(*wss, (void *)(uintptr_t)t->ss_sig_ctx.x[30]);
+        __darwin_arm_thread_state64_set_sp(*wss, t->ss_sig_ctx.sp);
+        __darwin_arm_thread_state64_set_pc_fptr(*wss, (void *)(uintptr_t)t->ss_sig_ctx.pc);
+        wss->__cpsr = (wss->__cpsr & 0x0FFFFFFFu) | (t->ss_sig_ctx.cpsr & 0xF0000000u);
+        memcpy(uc->uc_mcontext->__ns.__v, t->ss_sig_ctx.v, sizeof t->ss_sig_ctx.v);
+        uc->uc_mcontext->__ns.__fpcr = t->ss_sig_ctx.fpcr;
+        uc->uc_mcontext->__ns.__fpsr = t->ss_sig_ctx.fpsr;
+        return;
+    }
     if (!t || !atomic_load(&t->pause_req) || atomic_load(&t->svc_regs)) return;
     ucontext_t *uc = uc_; const struct __darwin_arm_thread_state64 *ss = &uc->uc_mcontext->__ss;
     if (!module_of((void *)__darwin_arm_thread_state64_get_pc(*ss))) return;   // in host code: do not stop; the requester resends
@@ -1775,7 +1792,7 @@ static void ss_fill_ctx_from_svc(const thr_t *t, dm_cpu_ctx_t *o) {
         for (int i = 0; i < 31; i++) o->x[i] = r[i];
         o->x[18] = t->svc_x18;
         o->sp = r[99];
-        o->pc = t->svc_pc;
+        o->pc = r[30] ? r[30] : t->svc_pc;
         o->cpsr = (uint32_t)r[96];
         o->fpsr = (uint32_t)r[97];
         o->fpcr = (uint32_t)r[98];
@@ -1886,7 +1903,7 @@ static void ss_reenter_wait_and_resume(thr_t *t, dm_ss_thr_snap_t *rs) {
     // Write SVC return values into restored context and resume guest execution right after the SVC gate
     if (rs->last_svc != 0x0B) ret_ctx.x[0] = (uint64_t)res;
     if (rs->wkind == 4) ret_ctx.x[1] = idx >= 0 ? (uint64_t)idx : 0;
-    ret_ctx.pc = rs->svc_pc;
+    ret_ctx.pc = (rs->has_svc_regs && rframe[30]) ? rframe[30] : rs->svc_pc;
     ret_ctx.sp = rframe[99];
     free(rs);
     dm_ctx_restore(&ret_ctx);
@@ -1936,6 +1953,7 @@ static void ss_apply_action_locked(thr_t *t) {
 
     if (act == 2 && rs) {   // Restore pure guest CPU context directly
         dm_cpu_ctx_t ctx = rs->ctx;
+        uint32_t mode = rs->mode;
         free(rs);
         g_unlock();
         pthread_setspecific(g_key18, (void *)(uintptr_t)ctx.x18_slot);
@@ -1943,6 +1961,13 @@ static void ss_apply_action_locked(thr_t *t) {
         pthread_setspecific(g_keytlr, (void *)(uintptr_t)ctx.tlr_slot);
         dm_tls_ss_adopt_current((uintptr_t)ctx.tls_slot, (uintptr_t)ctx.tlr_slot);
         guest_thread_set_handle(t->handle);
+        if (mode == DM_SS_THR_GUEST) {
+            t->ss_sig_ctx = ctx;
+            t->ss_sig_ctx_pending = 1;
+            sigset_t unb; sigemptyset(&unb); sigaddset(&unb, SIGUSR2);
+            pthread_sigmask(SIG_UNBLOCK, &unb, NULL);
+            pthread_kill(pthread_self(), SIGUSR2);
+        }
         dm_ctx_restore(&ctx);
     }
 
@@ -2174,7 +2199,11 @@ int dm_thr_ss_restore_world(const dm_ss_world_t *snap, uint64_t saved_img_lo, ui
             g_h[es->handle_r - 0x1000].obj = e;
         }
         if (es->se_guest_obj && es->handle_w && g_nse < (int)(sizeof g_se / sizeof g_se[0])) {
-            g_se[g_nse].ev = es->se_guest_obj;
+            uintptr_t se_addr = (uintptr_t)es->se_guest_obj;
+            if (img_delta && saved_img_hi > saved_img_lo && se_addr >= saved_img_lo && se_addr < saved_img_hi) {
+                se_addr += (uintptr_t)img_delta;
+            }
+            g_se[g_nse].ev = (void *)se_addr;
             g_se[g_nse].wh = es->handle_w;
             g_se[g_nse].id = es->se_binding_id;
             g_nse++;
