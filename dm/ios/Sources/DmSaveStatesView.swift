@@ -1,7 +1,7 @@
-// Minimal floating Save States strip over the live game (iOS, iPadOS & iPhone Duo).
+// Frosted-glass floating Save States dock over the live game (iOS, iPadOS & iPhone Duo).
 // Supports both touch and full gamepad navigation:
-//   - Touch: tap screenshot to resume, tap + to save, press-and-hold for Overwrite/Delete, tap game above to dismiss.
-//   - Gamepad: ZL+ZR+Minus toggles strip; D-pad/Left Stick navigates; A resumes/saves; hold A or press X/Y for Overwrite/Delete; B dismisses.
+//   - Touch: tap screenshot to load, tap + / header Save to save, press-and-hold for Overwrite/Delete, tap outside dock to dismiss.
+//   - Gamepad: ZL+ZR+Minus toggles dock; D-pad/Left Stick glides focus ring; A loads/saves; X quick-saves; Y or hold A for Overwrite/Delete; B dismisses.
 import SwiftUI
 import UIKit
 import QuartzCore
@@ -35,7 +35,7 @@ private struct SaveSlotModel: Identifiable, Equatable {
     }
 
     var relativeTime: String {
-        guard timestampUnix > 0 else { return "" }
+        guard timestampUnix > 0 else { return "Saved" }
         let dt = max(0, Date().timeIntervalSince1970 - Double(timestampUnix))
         if dt < 10 { return "Just now" }
         if dt < 60 { return "\(Int(dt))s ago" }
@@ -51,11 +51,13 @@ private final class SaveStatesStore: ObservableObject {
     @Published var busySlot: Int? = nil
     @Published var statusBanner: String? = nil
     @Published var statusError: Bool = false
+    @Published var gameViewport: CGRect = .zero
 
     // Gamepad focus & inline action pill state
     @Published var focusIndex: Int? = nil
     @Published var actionSlotId: Int? = nil
     @Published var actionSelection: Int = 0   // 0 = Overwrite, 1 = Delete
+    @Published var flashedSlotId: Int? = nil
 
     // Save swoop animation state
     @Published var hiddenLandingSlot: Int? = nil
@@ -71,14 +73,18 @@ private final class SaveStatesStore: ObservableObject {
     private var aHoldFired = false
     private var dismissAction: (() -> Void)?
 
+    // Occupied slots first in crisp Slot 1, Slot 2, Slot 3… order, followed by trailing "+ Save State" card
     var displayItems: [SaveSlotModel] {
-        let occupied = slots.filter { $0.occupied }.sorted { $0.timestampUnix > $1.timestampUnix }
-        var out: [SaveSlotModel] = []
+        let occupied = slots.filter { $0.occupied }.sorted { $0.id < $1.id }
+        var out = occupied
         if let empty = slots.first(where: { !$0.occupied }) {
             out.append(empty)
         }
-        out.append(contentsOf: occupied)
         return out
+    }
+
+    var firstEmptySlotId: Int? {
+        slots.first(where: { !$0.occupied })?.id
     }
 
     func reload() {
@@ -87,6 +93,16 @@ private final class SaveStatesStore: ObservableObject {
         let all = (0..<n).map { SaveSlotModel(from: raw[$0]) }
         self.slots = all.filter { $0.id >= 1 }
         clampFocus()
+        refreshGameViewport()
+    }
+
+    func refreshGameViewport() {
+        if let win = activeOverlayWindow() {
+            let rect = gameViewportRect(in: win)
+            if rect != gameViewport {
+                gameViewport = rect
+            }
+        }
     }
 
     func clampFocus() {
@@ -95,6 +111,17 @@ private final class SaveStatesStore: ObservableObject {
             focusIndex = nil
         } else if let idx = focusIndex, idx >= count {
             focusIndex = count - 1
+        }
+    }
+
+    func triggerFlash(slotId: Int) {
+        flashedSlotId = slotId
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) { [weak self] in
+            if self?.flashedSlotId == slotId {
+                withAnimation(.easeOut(duration: 0.14)) {
+                    self?.flashedSlotId = nil
+                }
+            }
         }
     }
 
@@ -142,7 +169,6 @@ private final class SaveStatesStore: ObservableObject {
             return
         }
 
-        // Direction from D-pad or Left Stick
         let lx = axes[0]
         let ly = axes[1]
         var hDir = 0
@@ -152,7 +178,6 @@ private final class SaveStatesStore: ObservableObject {
         if (b & kBtnUp) != 0 || ly > 14000 { vDir = -1 }
         else if (b & kBtnDown) != 0 || ly < -14000 { vDir = 1 }
 
-        // If inline Overwrite / Delete action pill is open, drive it directly
         if let actSlot = actionSlotId {
             let dir = hDir != 0 ? hDir : vDir
             if dir != 0 {
@@ -188,10 +213,9 @@ private final class SaveStatesStore: ObservableObject {
             return
         }
 
-        // Strip navigation
         if hDir != 0 {
             if focusIndex == nil {
-                focusIndex = 0
+                withAnimation(.spring(response: 0.24, dampingFraction: 0.80)) { focusIndex = 0 }
                 navDir = hDir
                 navNextTime = now + 0.32
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -212,8 +236,23 @@ private final class SaveStatesStore: ObservableObject {
             return
         }
 
-        // X or Y opens Overwrite/Delete on the focused occupied card
-        if (pressed & (kBtnX | kBtnY)) != 0 {
+        // X: Quick-Save into next empty slot (or open Overwrite/Delete if all full)
+        if (pressed & kBtnX) != 0 {
+            if busySlot == nil {
+                if let emptyId = firstEmptySlotId {
+                    save(slot: emptyId)
+                } else {
+                    if focusIndex == nil { focusIndex = 0 }
+                    if let idx = focusIndex, idx < items.count, items[idx].occupied {
+                        openActionPill(for: items[idx].id)
+                    }
+                }
+            }
+            return
+        }
+
+        // Y: Open Overwrite / Delete on focused occupied card
+        if (pressed & kBtnY) != 0 {
             if focusIndex == nil { focusIndex = 0 }
             if let idx = focusIndex, idx < items.count, items[idx].occupied {
                 openActionPill(for: items[idx].id)
@@ -221,16 +260,17 @@ private final class SaveStatesStore: ObservableObject {
             return
         }
 
-        // A: immediate save on "+", or short-press resume / 0.42s hold for Overwrite/Delete on occupied card
+        // A: immediate save on empty card, or short-press load / 0.42s hold for Overwrite/Delete
         if (pressed & kBtnA) != 0 {
             if focusIndex == nil {
-                focusIndex = 0
+                withAnimation(.spring(response: 0.24, dampingFraction: 0.80)) { focusIndex = 0 }
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 return
             }
             if let idx = focusIndex, idx < items.count {
                 let item = items[idx]
                 if !item.occupied {
+                    triggerFlash(slotId: item.id)
                     save(slot: item.id)
                     aDownTime = nil
                     aHoldFired = false
@@ -255,6 +295,7 @@ private final class SaveStatesStore: ObservableObject {
             if let _ = aDownTime, !aHoldFired {
                 aDownTime = nil
                 if let idx = focusIndex, idx < items.count, items[idx].occupied, let dismiss = dismissAction {
+                    triggerFlash(slotId: items[idx].id)
                     load(slot: items[idx].id, dismiss: dismiss)
                 }
             }
@@ -267,7 +308,7 @@ private final class SaveStatesStore: ObservableObject {
         let cur = focusIndex ?? 0
         let next = max(0, min(count - 1, cur + delta))
         if next != cur {
-            withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.80)) {
                 focusIndex = next
             }
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -295,6 +336,12 @@ private final class SaveStatesStore: ObservableObject {
                 self.statusError = !ok
                 self.reload()
                 if ok {
+                    if self.focusIndex != nil,
+                       let newIdx = self.displayItems.firstIndex(where: { $0.id == slot }) {
+                        withAnimation(.spring(response: 0.24, dampingFraction: 0.80)) {
+                            self.focusIndex = newIdx
+                        }
+                    }
                     self.hiddenLandingSlot = slot
                     UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                     let thumbPath = self.slots.first(where: { $0.id == slot })?.thumbPath ?? ""
@@ -341,7 +388,7 @@ private final class SaveStatesStore: ObservableObject {
         if queued == 0 {
             Unmanaged<CallbackBox>.fromOpaque(ptr).release()
             busySlot = nil
-            statusBanner = "Saved in an earlier session"
+            statusBanner = "Slot unavailable"
             statusError = true
         }
     }
@@ -380,8 +427,6 @@ private final class SaveStatesStore: ObservableObject {
         return win.bounds
     }
 
-    // Apple-screenshot-style capture animation: crisp shutter flash over the live game viewport,
-    // brief lifted-frame beat, then spring swoop directly into the saved slot card in the bottom strip.
     private func playSaveScreenshotAnimation(slot: Int, thumbPath: String) {
         guard let win = activeOverlayWindow(), let destRect = cardFrames[slot], !destRect.isEmpty else {
             hiddenLandingSlot = nil
@@ -390,7 +435,6 @@ private final class SaveStatesStore: ObservableObject {
         let gameRect = gameViewportRect(in: win)
         let thumb = !thumbPath.isEmpty ? UIImage(contentsOfFile: thumbPath) : nil
 
-        // 1. Crisp shutter flash confined to the live game viewport
         let flash = UIView(frame: gameRect)
         flash.backgroundColor = .white
         flash.alpha = 0.85
@@ -402,7 +446,6 @@ private final class SaveStatesStore: ObservableObject {
             flash.removeFromSuperview()
         })
 
-        // 2. Floating screenshot card that pops inward (Apple screenshot lift) and swoops into the slot
         let flyWrap = UIView(frame: gameRect)
         flyWrap.isUserInteractionEnabled = false
         flyWrap.backgroundColor = .clear
@@ -420,7 +463,7 @@ private final class SaveStatesStore: ObservableObject {
         flyImg.layer.cornerRadius = 0.0
         flyImg.layer.cornerCurve = .continuous
         flyImg.layer.borderColor = UIColor.white.cgColor
-        flyImg.layer.borderWidth = 3.5
+        flyImg.layer.borderWidth = 3.0
         flyWrap.addSubview(flyImg)
         win.addSubview(flyWrap)
 
@@ -431,7 +474,7 @@ private final class SaveStatesStore: ObservableObject {
         UIView.animate(withDuration: 0.13, delay: 0.0, options: .curveEaseOut, animations: {
             flyWrap.frame = liftedRect
             flyWrap.layer.shadowOpacity = 0.42
-            flyImg.layer.cornerRadius = 18.0
+            flyImg.layer.cornerRadius = 16.0
         }, completion: { [weak self] _ in
             UIView.animate(
                 withDuration: 0.42,
@@ -442,9 +485,9 @@ private final class SaveStatesStore: ObservableObject {
                 animations: {
                     let target = self?.cardFrames[slot] ?? destRect
                     flyWrap.frame = target
-                    flyWrap.layer.shadowRadius = 12.0
-                    flyWrap.layer.shadowOffset = CGSize(width: 0, height: 6)
-                    flyImg.layer.cornerRadius = 14.0
+                    flyWrap.layer.shadowRadius = 10.0
+                    flyWrap.layer.shadowOffset = CGSize(width: 0, height: 4)
+                    flyImg.layer.cornerRadius = 12.0
                     flyImg.layer.borderWidth = 1.0
                     flyImg.layer.borderColor = UIColor(white: 1.0, alpha: 0.24).cgColor
                 },
@@ -498,15 +541,18 @@ private struct SlotScreenshotCard: View {
     let width: CGFloat
     let height: CGFloat
     let isFocused: Bool
+    let isFlashed: Bool
     let isBusy: Bool
     let isHiddenForLanding: Bool
     let isLandingPop: Bool
+    let focusNamespace: Namespace.ID
     let onTap: () -> Void
     let onOverwrite: () -> Void
     let onDelete: () -> Void
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let ringShape = RoundedRectangle(cornerRadius: 13.5, style: .continuous)
         let card = Button(action: onTap) {
             ZStack {
                 if slot.occupied {
@@ -514,8 +560,11 @@ private struct SlotScreenshotCard: View {
                 } else {
                     emptyContent
                 }
+                if isFlashed {
+                    Color.white.opacity(0.32)
+                }
                 if isBusy {
-                    Color.black.opacity(0.50)
+                    Color.black.opacity(0.52)
                     ProgressView()
                         .tint(.white)
                 }
@@ -523,20 +572,32 @@ private struct SlotScreenshotCard: View {
             .frame(width: width, height: height)
             .clipShape(shape)
             .overlay(
-                shape.strokeBorder(
-                    isFocused ? Color.white : Color.white.opacity(slot.occupied ? 0.24 : 0.22),
-                    style: isFocused
-                        ? StrokeStyle(lineWidth: 2.5)
-                        : (slot.occupied
-                            ? StrokeStyle(lineWidth: 1.0)
-                            : StrokeStyle(lineWidth: 1.25, dash: [6, 5]))
-                )
+                Group {
+                    if !isFocused {
+                        shape.strokeBorder(
+                            Color.white.opacity(slot.occupied ? 0.20 : 0.24),
+                            style: slot.occupied
+                                ? StrokeStyle(lineWidth: 1.0)
+                                : StrokeStyle(lineWidth: 1.0, dash: [5, 4])
+                        )
+                    }
+                }
             )
-            .shadow(color: isFocused ? Color.white.opacity(0.28) : Color.black.opacity(0.45),
-                    radius: isFocused ? 14 : 12, y: isFocused ? 4 : 6)
-            .scaleEffect((isFocused ? 1.04 : 1.0) * (isLandingPop ? 1.035 : 1.0))
+            .overlay(
+                Group {
+                    if isFocused {
+                        ringShape
+                            .stroke(Color.white.opacity(0.98), lineWidth: 2.5)
+                            .padding(-2.5)
+                            .shadow(color: Color(red: 0.55, green: 0.85, blue: 1.0).opacity(0.82), radius: 10, x: 0, y: 0)
+                            .matchedGeometryEffect(id: "focusRing", in: focusNamespace)
+                    }
+                }
+            )
+            .scaleEffect((isFocused ? 1.032 : 1.0) * (isLandingPop ? 1.035 : 1.0) * (isFlashed ? 0.955 : 1.0))
             .opacity(isHiddenForLanding ? 0.0 : 1.0)
-            .animation(.spring(response: 0.22, dampingFraction: 0.82), value: isFocused)
+            .animation(.spring(response: 0.24, dampingFraction: 0.80), value: isFocused)
+            .animation(.easeOut(duration: 0.14), value: isFlashed)
             .background(
                 GeometryReader { proxy in
                     Color.clear.preference(key: SlotFramePreferenceKey.self, value: [slot.id: proxy.frame(in: .global)])
@@ -574,52 +635,92 @@ private struct SlotScreenshotCard: View {
                     .scaledToFill()
                     .frame(width: width, height: height)
                     .clipped()
+                    .opacity(isFocused ? (slot.liveSession ? 1.0 : 0.90) : (slot.liveSession ? 0.80 : 0.70))
             } else {
                 LinearGradient(
-                    colors: [Color(white: 0.16), Color(white: 0.08)],
+                    colors: [Color(red: 0.15, green: 0.16, blue: 0.20), Color(red: 0.07, green: 0.075, blue: 0.095)],
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing
                 )
                 Image(systemName: "gamecontroller.fill")
-                    .font(.system(size: 24))
+                    .font(.system(size: 22))
                     .foregroundStyle(.white.opacity(0.24))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
             LinearGradient(
-                colors: [.clear, .clear, Color.black.opacity(0.76)],
+                stops: [
+                    .init(color: .clear, location: 0.0),
+                    .init(color: .clear, location: 0.42),
+                    .init(color: Color.black.opacity(0.80), location: 1.0),
+                ],
                 startPoint: .top,
                 endPoint: .bottom
             )
 
-            if !slot.relativeTime.isEmpty {
-                Text(slot.relativeTime)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.96))
-                    .shadow(color: .black.opacity(0.65), radius: 2, y: 1)
-                    .lineLimit(1)
-                    .padding(.horizontal, 10)
-                    .padding(.bottom, 8)
+            // Top-left "Slot N" translucent pill badge (matches promo video)
+            VStack {
+                HStack {
+                    Text("Slot \(slot.id)")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.88))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Color.black.opacity(0.56), in: Capsule())
+                    Spacer(minLength: 0)
+                }
+                Spacer(minLength: 0)
             }
+            .padding(7)
+
+            Text(slot.relativeTime)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(.white.opacity(isFocused ? 0.98 : 0.84))
+                .shadow(color: .black.opacity(0.65), radius: 2, y: 1)
+                .lineLimit(1)
+                .padding(.horizontal, 8)
+                .padding(.bottom, 6)
         }
-        .opacity(slot.liveSession ? 1.0 : 0.62)
     }
 
     private var emptyContent: some View {
-        ZStack {
-            Rectangle()
-                .fill(.ultraThinMaterial)
-                .environment(\.colorScheme, .dark)
-            Color.black.opacity(0.28)
+        ZStack(alignment: .bottomLeading) {
+            Color.white.opacity(0.065)
+
             Image(systemName: "plus")
-                .font(.system(size: 22, weight: .medium))
-                .foregroundStyle(.white.opacity(isFocused ? 0.96 : 0.72))
+                .font(.system(size: 20, weight: .medium))
+                .foregroundStyle(.white.opacity(isFocused ? 0.98 : 0.72))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .offset(y: -4)
+
+            VStack {
+                HStack {
+                    Text("New")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.78))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Color.white.opacity(0.12), in: Capsule())
+                    Spacer(minLength: 0)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(7)
+
+            Text("Save State")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(.white.opacity(isFocused ? 0.92 : 0.56))
+                .lineLimit(1)
+                .padding(.horizontal, 8)
+                .padding(.bottom, 6)
         }
     }
 }
 
 struct DmSaveStatesView: View {
     @StateObject private var store = SaveStatesStore()
+    @Namespace private var focusNS
+    @State private var appeared = false
     let gameTitle: String
     let openedByGamepad: Bool
     let dismiss: () -> Void
@@ -630,97 +731,172 @@ struct DmSaveStatesView: View {
         self.dismiss = dismiss
     }
 
+    private func hintText(items: [SaveSlotModel]) -> String {
+        if store.actionSlotId != nil {
+            return "A  Confirm   •   B  Back"
+        }
+        if let idx = store.focusIndex, idx < items.count, !items[idx].occupied {
+            return "A  Save   •   B  Close"
+        }
+        return "A  Load   •   X  Save"
+    }
+
     var body: some View {
         GeometryReader { geo in
-            let isWide = geo.size.width > 560
-            let cardW: CGFloat = isWide ? 182 : 164
-            let cardH: CGFloat = round(cardW * 10.0 / 16.0)
+            let fullRect = CGRect(origin: .zero, size: geo.size)
+            let gameRect: CGRect = (store.gameViewport.width > 40 && store.gameViewport.height > 40)
+                ? store.gameViewport
+                : fullRect
+
+            let horizMargin: CGFloat = gameRect.width > 500 ? 22 : 12
+            let maxDockW = min(gameRect.width - horizMargin * 2, 620)
+            let targetDockW = max(min(gameRect.width - 16, 340), min(maxDockW, round(gameRect.width * 0.84)))
+            let dockW = min(targetDockW, gameRect.width - 16)
+            let sidePad: CGFloat = dockW > 420 ? 16 : 12
+            let cardGap: CGFloat = dockW > 420 ? 12 : 9
+            let innerW = dockW - sidePad * 2
+            let cardW = max(96, min(184, floor((innerW - cardGap * 2) / 3)))
+            let cardH = round(cardW * 192.0 / 336.0)
+            let cornerR: CGFloat = dockW > 420 ? 20 : 17
+            let headerH: CGFloat = 32
+            let scrollH = cardH + 20
+            let dockH = headerH + scrollH + 4
             let items = store.displayItems
 
-            ZStack(alignment: .bottom) {
-                // Tap anywhere on the live game above the floating strip to dismiss
+            let safeBottomLimit = geo.size.height - max(geo.safeAreaInsets.bottom, 10)
+            let dockBottom = min(gameRect.maxY - 12, safeBottomLimit)
+            let dockCenterX = gameRect.midX
+            let dockY = max(gameRect.minY + 8, dockBottom - dockH)
+            let showGamepadHints = (store.focusIndex != nil || openedByGamepad || store.actionSlotId != nil)
+
+            ZStack(alignment: .topLeading) {
+                // Tap anywhere outside the floating dock to dismiss
                 Color.black.opacity(0.001)
                     .ignoresSafeArea()
                     .onTapGesture {
                         if store.actionSlotId != nil {
-                            store.actionSlotId = nil
+                            withAnimation(.easeOut(duration: 0.14)) { store.actionSlotId = nil }
                         } else {
                             dismiss()
                         }
                     }
 
-                // Subtle bottom fade behind floating rectangles, seamless to physical screen edges
-                VStack(spacing: 0) {
-                    Spacer(minLength: 0)
-                    LinearGradient(
-                        colors: [.clear, Color.black.opacity(0.45), Color.black.opacity(0.80)],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                    .frame(height: cardH + 120)
-                }
-                .ignoresSafeArea()
+                // Subtle bottom scrim anchored to live game viewport
+                let fadeH = min(gameRect.height * 0.50, dockH + 86)
+                LinearGradient(
+                    colors: [.clear, Color.black.opacity(0.44)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(width: gameRect.width, height: fadeH)
+                .position(x: gameRect.midX, y: gameRect.maxY - fadeH / 2)
+                .opacity(appeared ? 1.0 : 0.0)
                 .allowsHitTesting(false)
 
-                // Floating strip along the bottom edge
-                VStack(alignment: .leading, spacing: 10) {
-                    if let actSlot = store.actionSlotId {
-                        HStack(spacing: 8) {
-                            Button {
-                                store.actionSlotId = nil
-                                store.save(slot: actSlot)
-                            } label: {
-                                Label("Overwrite", systemImage: "arrow.triangle.2.circlepath")
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundStyle(store.actionSelection == 0 ? .black : .white)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 8)
-                                    .background(store.actionSelection == 0 ? Color.white : Color.white.opacity(0.14), in: Capsule())
-                            }
-                            .buttonStyle(.plain)
+                // Inline Overwrite / Delete frosted pill directly above the dock
+                if let actSlot = store.actionSlotId {
+                    HStack(spacing: 7) {
+                        Button {
+                            withAnimation(.easeOut(duration: 0.14)) { store.actionSlotId = nil }
+                            store.save(slot: actSlot)
+                        } label: {
+                            Label("Overwrite", systemImage: "arrow.triangle.2.circlepath")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(store.actionSelection == 0 ? .black : .white)
+                                .padding(.horizontal, 13)
+                                .padding(.vertical, 7)
+                                .background(store.actionSelection == 0 ? Color.white : Color.white.opacity(0.14), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
 
+                        Button {
+                            withAnimation(.easeOut(duration: 0.14)) { store.actionSlotId = nil }
+                            store.delete(slot: actSlot)
+                        } label: {
+                            Label("Delete", systemImage: "trash")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(store.actionSelection == 1 ? .white : Color(red: 1, green: 0.42, blue: 0.42))
+                                .padding(.horizontal, 13)
+                                .padding(.vertical, 7)
+                                .background(store.actionSelection == 1 ? Color(red: 0.88, green: 0.16, blue: 0.20) : Color.white.opacity(0.14), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(5)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 1))
+                    .environment(\.colorScheme, .dark)
+                    .shadow(color: .black.opacity(0.45), radius: 14, y: 4)
+                    .position(x: dockCenterX, y: dockY - 26)
+                    .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                }
+
+                // Floating obsidian frosted-glass dock container (matches promo video UI)
+                let dockShape = RoundedRectangle(cornerRadius: cornerR, style: .continuous)
+                VStack(spacing: 0) {
+                    // Header row: "Save States" left + status pill + hints / Save pill right
+                    HStack(spacing: 8) {
+                        Text("Save States")
+                            .font(.system(size: 14.5, weight: .semibold))
+                            .tracking(-0.25)
+                            .foregroundStyle(.white.opacity(0.94))
+
+                        if let banner = store.statusBanner {
+                            Text(banner)
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(store.statusError ? Color(red: 1, green: 0.46, blue: 0.46) : .white.opacity(0.94))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 2.5)
+                                .background(
+                                    store.statusError
+                                        ? Color(red: 0.88, green: 0.18, blue: 0.22).opacity(0.26)
+                                        : Color.white.opacity(0.14),
+                                    in: Capsule()
+                                )
+                        }
+
+                        Spacer(minLength: 4)
+
+                        if showGamepadHints {
+                            Text(hintText(items: items))
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.62))
+                                .lineLimit(1)
+                        } else if let emptyId = store.firstEmptySlotId {
                             Button {
-                                store.actionSlotId = nil
-                                store.delete(slot: actSlot)
+                                store.save(slot: emptyId)
                             } label: {
-                                Label("Delete", systemImage: "trash")
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundStyle(store.actionSelection == 1 ? .white : Color(red: 1, green: 0.42, blue: 0.42))
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 8)
-                                    .background(store.actionSelection == 1 ? Color(red: 0.88, green: 0.16, blue: 0.20) : Color.white.opacity(0.14), in: Capsule())
+                                Label("Save", systemImage: "plus")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(.white.opacity(0.92))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 4)
+                                    .background(Color.white.opacity(0.14), in: Capsule())
                             }
                             .buttonStyle(.plain)
                         }
-                        .padding(6)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .environment(\.colorScheme, .dark)
-                        .shadow(color: .black.opacity(0.45), radius: 12, y: 4)
-                        .padding(.leading, max(geo.safeAreaInsets.leading, 18))
-                        .transition(.opacity.combined(with: .scale(scale: 0.94)))
-                    } else if let banner = store.statusBanner {
-                        Text(banner)
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(store.statusError ? Color(red: 1, green: 0.45, blue: 0.45) : .white)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 5)
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .padding(.horizontal, max(geo.safeAreaInsets.leading, 18))
                     }
+                    .padding(.horizontal, sidePad)
+                    .frame(height: headerH)
+                    .padding(.top, 2)
 
+                    // Horizontal card strip with silky sliding focus ring
                     ScrollViewReader { proxy in
                         ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 12) {
+                            HStack(spacing: cardGap) {
                                 ForEach(Array(items.enumerated()), id: \.element.id) { idx, slot in
                                     SlotScreenshotCard(
                                         slot: slot,
                                         width: cardW,
                                         height: cardH,
                                         isFocused: store.focusIndex == idx,
+                                        isFlashed: store.flashedSlotId == slot.id,
                                         isBusy: store.busySlot == slot.id,
                                         isHiddenForLanding: store.hiddenLandingSlot == slot.id,
                                         isLandingPop: store.landedPopSlot == slot.id,
+                                        focusNamespace: focusNS,
                                         onTap: {
+                                            store.triggerFlash(slotId: slot.id)
                                             if slot.occupied {
                                                 store.load(slot: slot.id, dismiss: dismiss)
                                             } else {
@@ -733,29 +909,54 @@ struct DmSaveStatesView: View {
                                     .id(slot.id)
                                 }
                             }
-                            .padding(.leading, max(geo.safeAreaInsets.leading, 18))
-                            .padding(.trailing, max(geo.safeAreaInsets.trailing, 18))
+                            .frame(minWidth: innerW, alignment: .center)
+                            .padding(.horizontal, sidePad)
                             .padding(.vertical, 10)
                         }
-                        .ignoresSafeArea(edges: .horizontal)
+                        .frame(height: scrollH)
                         .onPreferenceChange(SlotFramePreferenceKey.self) { frames in
                             store.cardFrames = frames
                         }
                         .onChange(of: store.focusIndex) { _, newIdx in
                             if let i = newIdx, i < items.count {
-                                withAnimation(.easeOut(duration: 0.18)) {
+                                withAnimation(.easeOut(duration: 0.20)) {
                                     proxy.scrollTo(items[i].id, anchor: .center)
                                 }
                             }
                         }
                     }
                 }
-                .padding(.bottom, max(geo.safeAreaInsets.bottom, 10))
+                .padding(.bottom, 2)
+                .frame(width: dockW, height: dockH)
+                .background(
+                    ZStack {
+                        dockShape
+                            .fill(.ultraThinMaterial)
+                            .environment(\.colorScheme, .dark)
+                        dockShape
+                            .fill(Color(red: 0.07, green: 0.075, blue: 0.095).opacity(0.72))
+                    }
+                )
+                .clipShape(dockShape)
+                .overlay(
+                    dockShape.strokeBorder(Color.white.opacity(0.22), lineWidth: 1.0)
+                )
+                .shadow(color: .black.opacity(0.48), radius: 22, x: 0, y: 8)
+                .position(x: dockCenterX, y: dockY + dockH / 2)
+                .offset(y: appeared ? 0 : 32)
+                .opacity(appeared ? 1.0 : 0.0)
             }
+            .ignoresSafeArea()
         }
         .onAppear {
             store.reload()
             store.startGamepad(initialFocus: openedByGamepad, dismiss: dismiss)
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                appeared = true
+            }
+            DispatchQueue.main.async {
+                store.refreshGameViewport()
+            }
         }
         .onDisappear {
             store.stopGamepad()
