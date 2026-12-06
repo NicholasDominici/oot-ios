@@ -1,0 +1,350 @@
+// Exercise production build gates and frame-limit writes against sparse synthetic module memory; Unreal's rows come from the console variables the rewriter names in main's fixups,
+// a target frame rate the game steps by from the field it names there (FPS_TARGET_PTR, FPS_TARGET_FIELD), Unreal's fixed frame rate on GEngine (UE_FIXED_RATE_PTR / _FIELD), and
+// Unity's targetFrameRate and vSyncCount from its internal-call table (UNITY_*), and Monolith's native interval (MONOLITH_INTERVAL).
+#include "../hle.h"
+#undef DM_GAME_FPS_MAX
+static int test_fps_max = 120;
+#define DM_GAME_FPS_MAX test_fps_max
+static int test_high = 120;   // what the frame step's hold allows (hle_nvn.c)
+int nvn_fps_high_now(void) { return test_high; }
+#include "../hle_fpslock.c"
+#include <assert.h>
+#include <math.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static module_t test_modules[1];
+module_t *g_mod = test_modules;
+int g_nmod;
+static int writes;
+void dm_guest_write_prepare(void *p, size_t n) { (void)p; assert(n == 1 || n == 4 || n == 8); writes++; }
+
+// adrp / add of a module offset into register r, at word i of the text (module offsets: the text at 0)
+static void cvar(const char *name, uint64_t off) { strcpy(g_mod[0].ue_cvar[g_mod[0].n_ue_cvar].name, name); g_mod[0].ue_cvar[g_mod[0].n_ue_cvar++].off = off; }
+
+static void adrp_add(uint32_t *t, uint32_t i, int r, uint64_t target) {
+    int64_t imm = (int64_t)((target & ~0xfffull) - ((i * 4ull) & ~0xfffull)) >> 12;
+    t[i] = 0x90000000u | (uint32_t)(imm & 3) << 29 | (uint32_t)((imm >> 2) & 0x7ffff) << 5 | (uint32_t)r;
+    t[i + 1] = 0x91000000u | (uint32_t)(target & 0xfff) << 10 | (uint32_t)r << 5 | (uint32_t)r;
+}
+static void frostbite_reg(uint8_t *base, uint32_t at, uint64_t ptr_off, int with_enable) {
+    uint32_t *t = (uint32_t *)base;
+    int64_t imm = (int64_t)((ptr_off & ~0xfffull) - (((at + 1) * 4ull) & ~0xfffull)) >> 12;
+    t[at] = with_enable ? (0x39400000u | (0x1f5u << 10) | 8u) : 0xD503201Fu;   // ldrb w8, [x0, #0x1f5] or nop
+    t[at + 1] = 0x90000000u | (uint32_t)(imm & 3) << 29 | (uint32_t)((imm >> 2) & 0x7ffff) << 5 | 9u;   // adrp x9, page
+    t[at + 2] = 0x6F01F7C1u;   // fmov v1.2d, #30.0
+    t[at + 3] = 0xF9400000u | (uint32_t)((ptr_off & 0xfff) >> 3) << 10 | 9u << 5 | 9u;   // ldr x9, [x9, #lo]
+    t[at + 4] = 0x3C808000u | 9u << 5 | 1u;   // stur q1, [x9, #8]
+}
+// A Frostbite main in miniature: the class name and field names in read-only data, the class record and its field list, the static constructor's registration of the
+// type info and a reader's settings lookup in the text, the instance cache word and the instance
+static uint8_t *frostbite(uint8_t *base, uint8_t *inst) {
+    g_mod[0].text_end = 0x1000; g_mod[0].ro_off = 0x2000; g_mod[0].size = 0x13000000;
+    uint64_t b = (uint64_t)(uintptr_t)base, rec = 0x3008, fields = 0x3100, rec2 = 0x3058, fields2 = 0x3160, ti = 0x40000, cache = 0x41000;
+    static const char names[] = "\0SimulationTimeSettingsX\0SimulationTimeSettings\0ForceSimRate\0MaxSimFps\0GameRenderSettings\0Enable";
+    memcpy(base + 0x2000, names, sizeof names);
+    uint64_t o_simx = 1, o_sim = o_simx + strlen(names + o_simx) + 1;
+    uint64_t o_rate = o_sim + strlen(names + o_sim) + 1, o_max = o_rate + strlen(names + o_rate) + 1;
+    uint64_t o_grs = o_max + strlen(names + o_max) + 1, o_en = o_grs + strlen(names + o_grs) + 1;
+    *(uint64_t *)(base + 0x3000) = b + 0x2000 + o_simx;   // a record of another class whose name starts the same
+    *(uint64_t *)(base + rec) = b + 0x2000 + o_sim; *(uint64_t *)(base + rec + 0x40) = b + fields;
+    *(uint64_t *)(base + fields) = b + 0x2000 + o_max; *(uint32_t *)(base + fields + 0x10) = 0x34;
+    *(uint64_t *)(base + fields + 0x20) = b + 0x2000 + o_rate; *(uint32_t *)(base + fields + 0x30) = 0x38;
+    *(uint64_t *)(base + rec2) = b + 0x2000 + o_grs; *(uint64_t *)(base + rec2 + 0x40) = b + fields2;
+    *(uint64_t *)(base + fields2) = b + 0x2000 + o_en; *(uint32_t *)(base + fields2 + 0x10) = 0x1f5;
+    uint32_t *t = (uint32_t *)base;
+    adrp_add(t, 100, 19, ti); adrp_add(t, 102, 8, rec); t[104] = 0xF9000000u | 19 << 5 | 8;   // str x8, [x19]
+    adrp_add(t, 200, 2, 0x42000);   // another word in x2 well before the lookup
+    adrp_add(t, 220, 1, ti); adrp_add(t, 222, 2, cache); t[224] = 0x94000000u;   // bl
+    *(uint64_t *)(inst + 8) = b + ti; *(uint64_t *)(base + cache) = (uint64_t)(uintptr_t)inst;
+    return inst;
+}
+
+static void check(int which) {
+    size_t len = 0x13000000;
+    uint8_t *base = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(base != MAP_FAILED);
+    g_nmod = 1; strcpy(g_mod[0].name, "main"); g_mod[0].base = base;
+    strcpy(g_mod[0].build_id, "94ceae325c205c4b9d6f7235552f28fd");
+    setenv("DM_FPS_TARGET", which == 27 ? "0" : which == 26 ? "120" : which >= 25 ? "60" : which == 22 || which == 24 ? "60" : which >= 19 ? "120" : which == 1 || which == 10 || which == 18 ? "30" : which == 2 || which == 11 ? "0" : "60", 1);
+    if (which >= 30) setenv("DM_FPS_TARGET", which == 31 || which == 34 ? "30" : which == 32 ? "0" : "60", 1);
+    if (which == 20) test_fps_max = 60;
+    int32_t *unity = (int32_t *)(base + 0x4afc868);
+    *unity = which == 1 ? 60 : which == 4 ? -1 : which == 5 ? 0 : 30;
+    uint8_t object[0x500] = {0};
+    float *f = NULL; int32_t *sync = NULL;
+    if (which <= 5 && which != 3) g_mod[0].unity_target_fps = 0x4afc868;   // 0 to 5: Unity's targetFrameRate where the rewriter found it (Pokémon Brilliant Diamond 1.3.0); 3: nothing found
+    if (which >= 58) {
+        uint8_t *skip = base + 0x6010;
+        skip[-1] = 0x91; skip[1] = 0x37;
+        g_mod[0].data_off = 0x6000; g_mod[0].guest_size = len;
+        g_mod[0].fps_target_ptr = 0x6000; g_mod[0].fps_target_field = 0xa0;
+        g_mod[0].fps_target_f32 = 1;
+        g_mod[0].lanoire_render_skip = which == 60 ? len : 0x6010;
+        if (which == 59) setenv("DM_FPS_TARGET", "30", 1);
+        if (which == 61) setenv("DM_FPS_TARGET", "0", 1);
+        f = (float *)(object + 0xa0); *f = 59.94f;
+        assert(dm_fps_lock_engine() == (which != 60));
+        dm_fps_lock_tick();
+        assert(*f == 59.94f && *skip == 0 && writes == 0);   // no engine object yet
+        *(uintptr_t *)(base + 0x6000) = (uintptr_t)object;
+        dm_fps_lock_tick(); dm_fps_lock_tick();
+        if (which == 58) {
+            assert(fabsf(*f - 119.88f) < 0.001f && *skip == 1 && writes == 2);
+            *f = 59.94f; *skip = 0;
+            dm_fps_lock_tick();
+            assert(fabsf(*f - 119.88f) < 0.001f && *skip == 1 && writes == 4);
+        } else assert(*f == 59.94f && *skip == 0 && writes == 0);
+        assert(skip[-1] == 0x91 && skip[1] == 0x37);
+        munmap(base, len); return;
+    } else if (which >= 50) {
+        uint8_t *interval = base + 0x6001;
+        interval[-1] = 0x91; interval[1] = 0x37;
+        *interval = which == 51 ? 1 : which == 53 ? 0 : which == 54 ? 3 : 2;
+        g_mod[0].data_off = which == 56 ? 0x6002 : 0x6000;
+        g_mod[0].guest_size = which == 55 ? 0x6001 : which == 57 ? (1ull << 32) + len : len;
+        g_mod[0].fps_interval_u8 = which == 57 ? (1ull << 32) + 0x6001 : 0x6001;
+        if (which == 51) setenv("DM_FPS_TARGET", "30", 1);
+        if (which == 52) setenv("DM_FPS_TARGET", "0", 1);
+        uint8_t want = which == 50 ? 1 : which == 53 ? 0 : which == 54 ? 3 : 2;
+        assert(dm_fps_lock_engine() == (which < 55));
+        dm_fps_lock_tick(); dm_fps_lock_tick();
+        assert(*interval == want && writes == (which == 50 || which == 51));
+        assert(interval[-1] == 0x91 && interval[1] == 0x37);
+        if (which == 50) {
+            *interval = 2;
+            dm_fps_lock_tick();
+            assert(*interval == 1 && writes == 2);
+        }
+        munmap(base, len); return;
+    } else if (which >= 30 && which <= 37) {   // any build with the engine-derived interval: its adjacent previous value belongs to the engine
+        g_mod[0].monolith_interval = 0x6000;
+        sync = (int32_t *)(base + 0x6000);
+        sync[0] = which == 31 ? 1 : which == 33 || which == 34 ? 0 : which == 35 ? -1 : which == 36 ? 5 : 2;
+        sync[1] = 17;
+        if (which == 37) g_mod[0].native_fps_blocked = 1;
+    } else if (which == 38 || which == 39) {   // Frostbite regulator negative cases: ambiguous (38) and missing GameRenderSettings.Enable guard (39)
+        strcpy(g_mod[0].build_id, "0123456789abcdef0123456789abcdef");
+        frostbite(base, object + 0x100);
+        *(float *)(object + 0x134) = 30; *(int32_t *)(object + 0x138) = 30;
+        frostbite_reg(base, 300, 0xda5d0f8, which == 38);
+        if (which == 38) frostbite_reg(base, 320, 0xda5d100, 1);
+        *(uintptr_t *)(base + 0xda5d0f8) = (uintptr_t)object;
+        double *d = (double *)(object + 8); d[0] = d[1] = 30;
+    } else if (which == 6) {
+        strcpy(g_mod[0].build_id, "c9a3dd7702075ecd90101f4555389582");
+        *(uintptr_t *)(base + 0x1295b3f0) = (uintptr_t)object;
+        f = (float *)(object + 0x434); *f = 30;
+    } else if (which == 7) {
+        strcpy(g_mod[0].build_id, "79e5950ffa85acf63e28c9aec051eac2");
+        f = (float *)(base + 0x13c94dc); *f = 1000.0f / 30;
+    } else if (which == 8) {   // Octopath Traveler 0: the frame limit and the present interval, and a variable the host does not write
+        strcpy(g_mod[0].build_id, "0123456789abcdef0123456789abcdef");
+        cvar("r.Streaming.PoolSize", 0x7c71608); cvar(DM_GAME_UE_FPS_CVAR, 0x7c738d0); cvar("rhi.SyncInterval", 0x7b32690);
+        *(uintptr_t *)(base + 0x7c738d0 + 0x10) = (uintptr_t)object;
+        *(uintptr_t *)(base + 0x7b32690 + 0x10) = (uintptr_t)(object + 16);
+        f = (float *)object; f[0] = f[1] = 30;
+        sync = (int32_t *)(object + 16); sync[0] = sync[1] = 2;
+    } else if (which == 14) {   // Frostbite frame regulator found dynamically on any build alongside SimulationTimeSettings
+        strcpy(g_mod[0].build_id, "0123456789abcdef0123456789abcdef");
+        frostbite(base, object + 0x100);
+        *(float *)(object + 0x134) = 30; *(int32_t *)(object + 0x138) = 30;
+        frostbite_reg(base, 300, 0xda5d0f8, 1);
+        *(uintptr_t *)(base + 0xda5d0f8) = (uintptr_t)object;
+        double *d = (double *)(object + 8); d[0] = d[1] = 30;
+    } else if (which == 15 || which == 16) {
+        strcpy(g_mod[0].build_id, "0123456789abcdef0123456789abcdef");
+        frostbite(base, object);
+        *(float *)(object + 0x34) = 30; *(int32_t *)(object + 0x38) = 30;
+        if (which == 16) *(uint64_t *)(object + 8) = 0;   // the cache word holds something else
+    } else if (which == 21) {   // Unreal at 120: the frame limit follows, and the present interval stays one vsync (60 / 120 is no interval)
+        strcpy(g_mod[0].build_id, "0123456789abcdef0123456789abcdef");
+        cvar(DM_GAME_UE_FPS_CVAR, 0x7c738d0); cvar("rhi.SyncInterval", 0x7b32690);
+        *(uintptr_t *)(base + 0x7c738d0 + 0x10) = (uintptr_t)object;
+        *(uintptr_t *)(base + 0x7b32690 + 0x10) = (uintptr_t)(object + 16);
+        f = (float *)object; f[0] = f[1] = 30;
+        sync = (int32_t *)(object + 16); sync[0] = sync[1] = 2;
+    } else if (which == 22 || which == 23 || which == 24) {   // DRAGON BALL: Sparking! ZERO: GEngine->FixedFrameRate (+0x9c8), which the Switch frame pace sets to 30, and the present interval;
+        // bUseFixedFrameRate (bit 0x40 of +0x9c4) set, except in 24 (an engine stepping by the time that passed, Princess Peach: Showtime!)
+        strcpy(g_mod[0].build_id, "0123456789abcdef0123456789abcdef");
+        cvar(DM_GAME_UE_FPS_CVAR, 0x7c738d0); cvar("rhi.SyncInterval", 0x7b32690);   // t.MaxFPS registered but never set: 0 stays
+        *(uintptr_t *)(base + 0x7b32690 + 0x10) = (uintptr_t)(object + 16);
+        sync = (int32_t *)(object + 16); sync[0] = sync[1] = 2;
+        g_mod[0].ue_fixed_ptr = 0x9aefa30; g_mod[0].ue_fixed_field = 0x9c8;
+        *(uintptr_t *)(base + 0x9aefa30) = (uintptr_t)(object + 0x100) - 0x9c8;   // the engine object, placed so its field at +0x9c8 lands inside object
+        f = (float *)(object + 0x100); *f = 30;
+        g_mod[0].ue_fixed_flag = 0x9c4 << 8 | 0x40;
+        if (which != 24) object[0x100 - 4] = 0x47;   // the flag byte at +0x9c4, bit 0x40 set among others (Pikmin 4: 0x47)
+        else object[0x100 - 4] = 0x07;
+    } else if (which >= 25 && which <= 29) {   // Unity, at the places the rewriter found through the internal-call table (The Rogue Prince of Persia 1.1.0): vSyncCount in quality
+        // level 1 of 0x100-byte levels, set to 2 (0 in 29, where the game paces by targetFrameRate), and targetFrameRate (-1; 60 in 26, 30 in 29); 28: Pokémon Brilliant Diamond's
+        // targetFrameRate field (found from code registration, Unity 2019.4), set to 30
+        if (which != 28) strcpy(g_mod[0].build_id, "0123456789abcdef0123456789abcdef");
+        g_mod[0].unity_target_fps = which == 28 ? 0x4afc868 : 0x8d33de8;
+        g_mod[0].unity_qs_ptr = 0x90957d8; g_mod[0].unity_qs_idx = 0x64; g_mod[0].unity_qs_arr = 0x20; g_mod[0].unity_qs_size = 0x100; g_mod[0].unity_qs_vsync = 0x88;
+        *(uintptr_t *)(base + 0x90957d8) = (uintptr_t)object;
+        *(int32_t *)(object + 0x64) = 1; *(uintptr_t *)(object + 0x20) = (uintptr_t)(object + 0x100);   // two levels from object + 0x100: level 1's count at +0x288
+        sync = (int32_t *)(object + 0x100 + 0x100 + 0x88); *sync = which == 29 ? 0 : 2; sync[-0x40] = 3;   // and level 0's, which the host must not touch
+        if (which != 28) { int32_t *t = (int32_t *)(base + 0x8d33de8); *t = which == 26 ? 60 : which == 29 ? 30 : -1; }
+    } else if (which == 17 || which == 18 || which == 19 || which == 20) {   // Fire Emblem Fortune's Weave: the target the rewriter found, 30 in gameplay (17) or 60 in a menu (18, at DM_FPS_TARGET=30)
+        strcpy(g_mod[0].build_id, "0123456789abcdef0123456789abcdef");
+        g_mod[0].fps_target_ptr = 0x21e60d8; g_mod[0].fps_target_field = 0x1dc;
+        *(uintptr_t *)(base + 0x21e60d8) = (uintptr_t)object;
+        *(int32_t *)(object + 0x1dc) = which == 17 ? 30 : 60;
+    } else if (which == 40) {
+        g_mod[0].fps_target_ptr = 0x6000; g_mod[0].fps_target_field = 0x43c; g_mod[0].fps_target_f32 = 1;
+        *(uintptr_t *)(base + 0x6000) = (uintptr_t)object;
+        f = (float *)(object + 0x438); f[0] = f[1] = 30;
+    } else if (which >= 41) {
+        sync = (int32_t *)(base + 0x6000);
+        f = (float *)(base + 0x6010);
+        g_mod[0].unity_nvn_count = 0x6000;
+        if (which != 45) g_mod[0].unity_nvn_period = 0x6010;
+        if (which >= 46) g_mod[0].unity_nvn_single_vblank = 1;
+        if (which == 42 || which == 47) setenv("DM_FPS_TARGET", "30", 1);
+        if (which == 43 || which == 49) setenv("DM_FPS_TARGET", "0", 1);
+        *sync = which == 44 || which == 48 ? 0 : which == 42 || which == 47 ? 1 : 2;
+        *f = *sync / 60.0f;
+    } else if (which >= 9) {   // the present interval alone (UE 4.18's nvn.SyncInterval); 12: a main the rewriter found no variable in
+        strcpy(g_mod[0].build_id, "0123456789abcdef0123456789abcdef");
+        if (which != 12) cvar("nvn.SyncInterval", 0x8adca10);
+        *(uintptr_t *)(base + 0x8adca10 + 0x10) = which == 13 ? 0 : (uintptr_t)object;
+        sync = (int32_t *)object; sync[0] = sync[1] = which == 10 ? 1 : 2;
+    }
+    int engine = which != 3 && which != 12 && which != 37 && which != 45;   // no field found, or a required timing correction missing
+    if (which & 1) assert(dm_fps_lock_engine() == engine);   // the graphics layer's present cap may ask before the first present (the acquire)
+    dm_fps_lock_tick();
+    assert(dm_fps_lock_engine() == engine);
+    if (which >= 41) {
+        int32_t want = which == 41 || which == 46 ? 1 : which == 44 || which == 48 ? 0 : 2;
+        float period = which == 46 ? 0.0f : want / 60.0f;
+        int expected_writes = which == 41 || which == 42 || which == 46 || which == 47 ? 2 : 0;
+        assert(*sync == want && *f == period && writes == expected_writes);
+        dm_fps_lock_tick();
+        assert(writes == expected_writes);
+        if (which == 41 || which == 46) {
+            *sync = 2; *f = 2 / 60.0f;
+            dm_fps_lock_tick();
+            assert(*sync == want && *f == period && writes == 4);
+        }
+        munmap(base, len); return;
+    }
+    if (which == 40) {
+        assert(f[0] == 30 && f[1] == 60 && writes == 1);   // MaxFps changes, BaseFps remains the engine's time unit.
+        dm_fps_lock_tick(); assert(writes == 1);
+        f[1] = 30; dm_fps_lock_tick(); assert(f[0] == 30 && f[1] == 60 && writes == 2);
+        munmap(base, len); return;
+    }
+    if (which >= 30 && which <= 37) {
+        assert(sync[1] == 17);   // no fabricated previous-frame state
+        if (which == 30 || which == 33) {
+            assert(sync[0] == 1 && writes == 1);
+            dm_fps_lock_tick(); assert(writes == 1);
+            sync[0] = 2; dm_fps_lock_tick(); assert(sync[0] == 1 && writes == 2);
+        } else if (which == 31) assert(sync[0] == 2 && writes == 1);
+        else if (which == 32) assert(sync[0] == 2 && writes == 0);   // 0 target: the game's own setting
+        else if (which == 34) assert(sync[0] == 0 && writes == 0);   // zero interval already means two vsyncs
+        else if (which == 37) assert(sync[0] == 2 && writes == 0);   // discovered interval, but no verified camera correction: keep native 30
+        else if (which == 35) {
+            assert(sync[0] == -1 && writes == 0);   // not initialized yet
+            sync[0] = 2; dm_fps_lock_tick(); assert(sync[0] == 1 && writes == 1);
+        } else assert(sync[0] == 5 && writes == 0);   // an unexpected value is left alone
+        munmap(base, len); return;
+    }
+    if (which == 19) {   // 120: the target follows the hold, so the game's step stays what the screen shows; the game setting its own 30 again changes nothing
+        int32_t *t = (int32_t *)(object + 0x1dc);
+        assert(*t == 120);
+        test_high = 60; dm_fps_lock_tick(); assert(*t == 60);
+        test_high = 120; dm_fps_lock_tick(); assert(*t == 120);
+        *t = 30; dm_fps_lock_tick(); assert(*t == 120);
+        munmap(base, len); return;
+    }
+    if (which == 20) { assert(*(int32_t *)(object + 0x1dc) == 60); munmap(base, len); return; }   // a game not checked at 120 runs at 60
+    if (which == 22) {   // 60: the fixed rate and the interval; the frame pace setting 30 again (a mode change) is raised again
+        assert(*f == 60 && sync[0] == 1 && sync[1] == 1 && writes == 3);
+        *f = 30; dm_fps_lock_tick(); assert(*f == 60 && writes == 4);
+        munmap(base, len); return;
+    }
+    if (which == 24) { assert(*f == 30 && sync[0] == 1 && sync[1] == 1 && writes == 2); munmap(base, len); return; }   // flag off: the rate is left, the interval written
+    if (which == 23) {   // 120: the fixed rate follows the hold, the interval stays one vsync
+        assert(*f == 120 && sync[0] == 1 && sync[1] == 1);
+        test_high = 60; dm_fps_lock_tick(); assert(*f == 60);
+        test_high = 120; dm_fps_lock_tick(); assert(*f == 120);
+        munmap(base, len); return;
+    }
+    if (which >= 25 && which <= 29) {
+        int32_t *t = (int32_t *)(base + 0x8d33de8);
+        assert(sync[-0x40] == 3);
+        if (which == 25) {   // 60: one vsync; targetFrameRate unset (-1) stays; the game setting 2 again (a scene change) is undone
+            assert(*sync == 1 && *t == -1 && writes == 1);
+            dm_fps_lock_tick(); assert(writes == 1);
+            *sync = 2; dm_fps_lock_tick(); assert(*sync == 1 && writes == 2);
+        } else if (which == 26) {   // 120: still one vsync; the target follows the hold
+            assert(*sync == 1 && *t == 120);
+            test_high = 60; dm_fps_lock_tick(); assert(*sync == 1 && *t == 60);
+        } else if (which == 27) assert(*sync == 2 && *t == -1 && writes == 0);   // no target: left as the game sets them, though the engine limit is there
+        else if (which == 28) assert(*sync == 1 && *unity == 60 && writes == 2);   // the count and the target, each written once
+        else assert(*sync == 0 && *t == 60 && writes == 1);   // 29: a count of 0 is the game's choice to pace by targetFrameRate, which is raised
+        munmap(base, len); return;
+    }
+    if (which == 21) {
+        assert(f[0] == 120 && f[1] == 120 && sync[0] == 1 && sync[1] == 1);
+        test_high = 60; dm_fps_lock_tick(); assert(f[0] == 60 && f[1] == 60 && sync[0] == 1 && sync[1] == 1);
+        munmap(base, len); return;
+    }
+    if (which == 0) {
+        assert(*unity == 60 && writes == 1);
+        dm_fps_lock_tick(); assert(writes == 1);
+        *unity = 30; dm_fps_lock_tick(); assert(*unity == 60 && writes == 2);
+    } else if (which == 1) assert(*unity == 30 && writes == 1);
+    else if (which >= 2 && which <= 5) {
+        assert(writes == 0);
+        assert(*unity == (which == 4 ? -1 : which == 5 ? 0 : 30));
+    } else if (which == 6) assert(*f == 60 && writes == 1);
+    else if (which == 7) assert(fabsf(*f - (1000.0f / 60 - 0.5f)) < 0.001f && writes == 1);
+    else if (which == 8) assert(f[0] == 60 && f[1] == 60 && sync[0] == 1 && sync[1] == 1 && writes == 4);
+    else if (which == 9) {
+        assert(sync[0] == 1 && sync[1] == 1 && writes == 2);
+        dm_fps_lock_tick(); assert(writes == 2);
+        sync[0] = sync[1] = 2; dm_fps_lock_tick();
+        assert(sync[0] == 1 && sync[1] == 1 && writes == 4);
+    } else if (which == 10) assert(sync[0] == 2 && sync[1] == 2 && writes == 2);
+    else if (which == 14) {
+        double *d = (double *)(object + 8);
+        assert(d[0] == 60 && d[1] == 60 && *(float *)(object + 0x134) == 60 && *(int32_t *)(object + 0x138) == 60 && writes == 4);
+        d[0] = d[1] = 30; dm_fps_lock_tick();
+        assert(d[0] == 60 && d[1] == 60 && writes == 6);
+    } else if (which == 38 || which == 39) {
+        double *d = (double *)(object + 8);
+        assert(d[0] == 30 && d[1] == 30 && *(float *)(object + 0x134) == 60 && *(int32_t *)(object + 0x138) == 60 && writes == 2);
+    } else if (which == 15) {
+        assert(*(float *)(object + 0x34) == 60 && *(int32_t *)(object + 0x38) == 60 && writes == 2);
+        dm_fps_lock_tick(); assert(writes == 2);
+        *(int32_t *)(object + 0x38) = 30; dm_fps_lock_tick(); assert(*(int32_t *)(object + 0x38) == 60 && writes == 3);
+    } else if (which == 17) {
+        int32_t *t = (int32_t *)(object + 0x1dc);
+        assert(*t == 60 && writes == 1);
+        dm_fps_lock_tick(); assert(writes == 1);
+        *t = 30; dm_fps_lock_tick(); assert(*t == 60 && writes == 2);   // the game sets 30 again where gameplay starts
+    } else if (which == 18) assert(*(int32_t *)(object + 0x1dc) == 30 && writes == 1);
+    else if (which == 16) assert(*(float *)(object + 0x34) == 30 && *(int32_t *)(object + 0x38) == 30 && writes == 0);
+    else if (which == 13) {
+        assert(sync[0] == 2 && sync[1] == 2 && writes == 0);
+        *(uintptr_t *)(base + 0x8adca10 + 0x10) = (uintptr_t)object;
+        dm_fps_lock_tick();
+        assert(sync[0] == 1 && sync[1] == 1 && writes == 2);
+    }
+    else assert(sync[0] == 2 && sync[1] == 2 && writes == 0);
+    munmap(base, len);
+}
+
+int main(void) {
+    // Each process starts the production one-time initialization with a fresh build and target.
+    for (int i = 0; i < 62; i++) {
+        pid_t p = fork(); assert(p >= 0);
+        if (!p) { check(i); _exit(0); }
+        int status; assert(waitpid(p, &status, 0) == p); assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+    puts("Frame limits: integer/float FPS, milliseconds, vsync copies, build gates, found fields and overrides passed");
+}

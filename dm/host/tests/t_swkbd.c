@@ -1,0 +1,204 @@
+// Exercise the software keyboard's argument layout, text conversion and inline state transitions.
+#include "../hle.h"
+#include <mach-o/getsect.h>
+#include <stdio.h>
+
+Result swkbd_show(void *out, const void *arg, int (*input)(const char *, const char *, const char *, const char *, int, char *, int));
+int front_text_input(const char *t, const char *s, const char *g, const char *i, int m, char *o, int c) { (void)t; (void)s; (void)g; (void)i; (void)m; (void)o; (void)c; return -1; }
+
+static int fails, checks;
+#define CHECK(c, ...) do { checks++; if (!(c)) { fails++; printf("  ✗ "); printf(__VA_ARGS__); printf("\n"); } } while (0)
+
+extern const struct mach_header_64 _mh_execute_header;
+static void *inline_hook(const char *name) {
+    unsigned long bytes = 0;
+    const hle_force_ent *entries = (const hle_force_ent *)getsectiondata(&_mh_execute_header, "__DATA", "swforce", &bytes);
+    for (size_t i = 0; entries && i < bytes / sizeof *entries; ++i) {
+        if (!strcmp(entries[i].name, name)) return entries[i].fn;
+    }
+    return NULL;
+}
+
+typedef struct { uint16_t str[502]; int32_t length; } inline_enter_arg;
+static int inline_enters;
+static void inline_enter(const inline_enter_arg *arg) {
+    ++inline_enters;
+    CHECK(arg->length == 3 && arg->str[0] == 'K' && arg->str[1] == 'b' && arg->str[2] == 'd', "inline keyboard text differs");
+}
+
+static int sdk_major = 16;
+static size_t sdk_workbuf_offset = 0;
+int dm_sdk_major(void) { return sdk_major; }
+size_t dm_sdk_swkbd_workbuf_offset(void) { return sdk_workbuf_offset; }
+
+// Input stub: record the arguments received and return as configured
+static const char *g_reply; static int g_ret, g_called; static char g_title[256], g_init[256]; static int g_max;
+static int stub(const char *t, const char *s, const char *g, const char *i, int m, char *o, int c) {
+    (void)s; (void)g; g_called++; snprintf(g_title, sizeof g_title, "%s", t); snprintf(g_init, sizeof g_init, "%s", i); g_max = m;
+    if (g_ret > 0) snprintf(o, c, "%s", g_reply);
+    return g_ret;
+}
+
+static uint8_t arg[0x580], work[0x1000], sbuf[0x7d4];   // ShowKeyboardArg through SDK 18 (+0x518) and a hypothetical future offset (+0x560)
+static struct { uint8_t *p; uint64_t n; } str = {sbuf, sizeof sbuf};
+static void mkarg(int utf8, int maxlen, const uint16_t *init, int ilen) {
+    memset(arg, 0, sizeof arg); memset(work, 0, sizeof work); memset(sbuf, 0xAA, sizeof sbuf);
+    str.n = sizeof sbuf;   // a fresh String per call, its capacity at +8 (the SDK only reads it)
+    static const uint16_t title[] = {0x8D77, 0x540D, 0};                 // U+8D77 U+540D, the game's "Name your character" title
+    memcpy(arg + 0x24, title, sizeof title);
+    memcpy(arg + 0x3ac, &maxlen, 4); arg[0x3bd] = (uint8_t)utf8;
+    int off = 0x14; memcpy(arg + 0x3c0, &off, 4); memcpy(arg + 0x3c4, &ilen, 4);   // the way SetInitialTextUtf8 writes it
+    memcpy(work + off, init, (size_t)ilen * 2);
+    uint8_t *w = work; memcpy(arg + 0x4d0, &w, 8);
+    g_called = 0;
+}
+static int bytes_eq(const uint8_t *want, size_t n) {   // the first n bytes equal the expectation, and everything after to the end of the buffer is 0
+    if (memcmp(sbuf, want, n)) return 0;
+    for (size_t i = n; i < sizeof sbuf; i++) if (sbuf[i]) return 0;
+    return 1;
+}
+
+void dm_applet_enter(const char *name) { (void)name; }   // hle_oe.c: ShowKeyboard holds the game out of focus; swkbd_show, tested here, does not
+void dm_applet_leave(void) {}
+void guest_clock_freeze_for(int reason, int on) { (void)reason; (void)on; }   // the real implementation is in hle_os.c; the unit test does not care about the clock
+int main(void) {
+    unsetenv("DM_KBD");
+    static const uint16_t hero[] = {'H', 'e', 'r', 'o'};
+
+    printf("1 OK, UTF-8 output (what the game actually uses)\n");
+    mkarg(1, 16, hero, 4); g_ret = 1; g_reply = "Ünï\xE5\x90\x8D";   // reply with a CJK character (U+540D, UTF-8 escaped)
+    Result r = swkbd_show(&str, arg, stub);
+    static const uint8_t w1[] = {0xC3, 0x9C, 0x6E, 0xC3, 0xAF, 0xE5, 0x90, 0x8D, 0x00};   // U+00DC n U+00EF U+540D + terminating 0
+    CHECK(r == 0, "Result %#x expected 0", r);
+    CHECK(bytes_eq(w1, sizeof w1), "UTF-8 write-back bytes differ");
+    CHECK(str.n == sizeof sbuf, "String byte count %llu changed, the SDK leaves the capacity", (unsigned long long)str.n);
+    CHECK(!strcmp(g_title, "\xE8\xB5\xB7\xE5\x90\x8D"), "title decoded as '%s', expected U+8D77 U+540D", g_title);
+    CHECK(!strcmp(g_init, "Hero"), "initial text decoded as '%s', expected Hero", g_init);
+    CHECK(g_max == 16, "limit %d expected 16", g_max);
+
+    printf("2 cancel → 0x29F, buffer untouched\n");
+    mkarg(1, 16, hero, 4); g_ret = 0;
+    r = swkbd_show(&str, arg, stub);
+    CHECK(r == 0x29F, "Result %#x expected 0x29F", r);
+    CHECK(sbuf[0] == 0xAA && sbuf[sizeof sbuf - 1] == 0xAA, "cancel changed the buffer");
+    CHECK(str.n == sizeof sbuf, "cancel changed the String byte count");
+
+    printf("3 no window (input returns -1) → treated as cancel 0x29F\n");
+    mkarg(1, 16, hero, 4); g_ret = -1;
+    CHECK(swkbd_show(&str, arg, stub) == 0x29F, "no window did not return cancel");
+
+    printf("4 UTF-16 output (isUseUtf8 = 0)\n");
+    mkarg(0, 16, hero, 0); g_ret = 1; g_reply = "A\xE5\x90\x8D";   // 'A' + U+540D (UTF-8 escaped)
+    r = swkbd_show(&str, arg, stub);
+    static const uint8_t w4[] = {0x41, 0x00, 0x0D, 0x54, 0x00, 0x00};   // 'A' U+540D terminating 0 (little endian)
+    CHECK(r == 0 && bytes_eq(w4, sizeof w4), "UTF-16 write-back bytes differ");
+    CHECK(str.n == sizeof sbuf, "String byte count %llu changed, the SDK leaves the capacity", (unsigned long long)str.n);
+    CHECK(g_init[0] == 0, "initial length 0 should give no initial text");
+
+    printf("5 maximum length truncation (3 characters)\n");
+    mkarg(1, 3, hero, 4); g_ret = 1; g_reply = "ABCDE";
+    swkbd_show(&str, arg, stub);
+    static const uint8_t w5[] = {'A', 'B', 'C', 0};
+    CHECK(bytes_eq(w5, sizeof w5), "truncation result differs");
+    CHECK(str.n == sizeof sbuf, "String byte count %llu changed, the SDK leaves the capacity", (unsigned long long)str.n);
+
+    printf("6 truncation does not split a surrogate pair (limit 2 units, a + U+1F600 needs 3 units)\n");
+    mkarg(1, 2, hero, 4); g_ret = 1; g_reply = "a\xF0\x9F\x98\x80";
+    swkbd_show(&str, arg, stub);
+    static const uint8_t w6[] = {'a', 0};
+    CHECK(bytes_eq(w6, sizeof w6), "surrogate pair split or not truncated");
+
+    printf("7 DM_KBD gives the text directly: input box not called\n");
+    setenv("DM_KBD", "Kbd", 1);
+    mkarg(1, 16, hero, 4); g_ret = 0;
+    r = swkbd_show(&str, arg, stub);
+    static const uint8_t w7[] = {'K', 'b', 'd', 0};
+    CHECK(r == 0 && bytes_eq(w7, sizeof w7) && g_called == 0, "DM_KBD path differs (input box called %d times)", g_called);
+    unsetenv("DM_KBD");
+
+    printf("8 SDK 4 keyboard uses the work buffer at +0x400\n");
+    sdk_major = 4;
+    mkarg(0, 16, hero, 4);
+    memcpy(arg + 0x400, arg + 0x4d0, sizeof(uint8_t *));
+    memset(arg + 0x4d0, 0, sizeof(uint8_t *));
+    g_ret = 1; g_reply = "World";
+    r = swkbd_show(&str, arg, stub);
+    static const uint8_t w8[] = {'W', 0, 'o', 0, 'r', 0, 'l', 0, 'd', 0, 0, 0};
+    CHECK(!strcmp(g_init, "Hero"), "SDK 4 initial text decoded as '%s', expected Hero", g_init);
+    CHECK(r == 0 && bytes_eq(w8, sizeof w8), "SDK 4 UTF-16 write-back bytes differ");
+
+    printf("9 SDK 1 keyboard uses the work buffer at +0x3e0\n");
+    sdk_major = 1;
+    mkarg(1, 10, hero, 4);
+    memcpy(arg + 0x3e0, arg + 0x4d0, sizeof(uint8_t *));
+    memset(arg + 0x400, 0x55, sizeof(uint8_t *));   // poison newer slots to ensure they are not read
+    memset(arg + 0x4d0, 0x55, sizeof(uint8_t *));
+    g_ret = 1; g_reply = "Ray";
+    r = swkbd_show(&str, arg, stub);
+    static const uint8_t w9[] = {'R', 'a', 'y', 0};
+    CHECK(!strcmp(g_init, "Hero"), "SDK 1 initial text decoded as '%s', expected Hero", g_init);
+    CHECK(r == 0 && bytes_eq(w9, sizeof w9), "SDK 1 UTF-8 write-back bytes differ");
+
+    printf("10 SDK 18+ fallback uses +0x518 (issue #3546)\n");
+    sdk_major = 19;   // Pokémon Friends' SDK 19.3.11: MakePreset clears 0x518 bytes, so +0x4d0 stays 0
+    mkarg(1, 10, hero, 4);
+    memcpy(arg + 0x518, arg + 0x4d0, sizeof(uint8_t *));
+    memset(arg + 0x4d0, 0, sizeof(uint8_t *));
+    g_ret = 1; g_reply = "Carl";
+    r = swkbd_show(&str, arg, stub);
+    static const uint8_t w10[] = {'C', 'a', 'r', 'l', 0};
+    CHECK(!strcmp(g_init, "Hero"), "SDK 19 initial text decoded as '%s', expected Hero", g_init);
+    CHECK(r == 0 && bytes_eq(w10, sizeof w10), "SDK 19 UTF-8 write-back bytes differ");
+
+    printf("11 unknown SDK (0) and unverified boundaries (2, 17) fail closed without reading past an older struct\n");
+    uint8_t *small_arg = calloc(1, 0x3e0);   // exact minimal size up to SDK 1's workBuf: ASan catches any read at +0x3e0/+0x400/+0x4d0/+0x518
+    if (!small_arg) return 1;
+    int unk_sdks[] = {0, 2, 17};
+    for (size_t i = 0; i < sizeof unk_sdks / sizeof *unk_sdks; i++) {
+        sdk_major = unk_sdks[i];
+        mkarg(1, 10, hero, 4);
+        memcpy(small_arg, arg, 0x3e0);
+        g_ret = 1; g_reply = "Safe";
+        r = swkbd_show(&str, small_arg, stub);
+        static const uint8_t w11[] = {'S', 'a', 'f', 'e', 0};
+        CHECK(g_init[0] == 0, "SDK %d should skip initial text when layout is unknown, got '%s'", sdk_major, g_init);
+        CHECK(r == 0 && bytes_eq(w11, sizeof w11), "SDK %d write-back bytes differ", sdk_major);
+    }
+    free(small_arg);
+
+    printf("12 SDK-decoded offset takes precedence even when SDK version is unknown or layout grows\n");
+    sdk_major = 0;
+    sdk_workbuf_offset = 0x560;
+    mkarg(1, 10, hero, 4);
+    memcpy(arg + 0x560, arg + 0x4d0, sizeof(uint8_t *));
+    memset(arg + 0x4d0, 0, sizeof(uint8_t *));
+    g_ret = 1; g_reply = "Decoded";
+    r = swkbd_show(&str, arg, stub);
+    static const uint8_t w12[] = {'D', 'e', 'c', 'o', 'd', 'e', 'd', 0};
+    CHECK(!strcmp(g_init, "Hero"), "decoded +0x560 initial text decoded as '%s', expected Hero", g_init);
+    CHECK(r == 0 && bytes_eq(w12, sizeof w12), "decoded +0x560 write-back bytes differ");
+    sdk_workbuf_offset = 0;
+
+    printf("13 inline keyboard shows before delivering text and returning to ready\n");
+    unsigned (*init)(void *, void *) = inline_hook("_ZN2nn5swkbd14InlineKeyboard10InitializeEPv");
+    void (*set_enter)(void *, void (*)(const inline_enter_arg *)) = inline_hook("_ZN2nn5swkbd14InlineKeyboard23SetDecidedEnterCallbackEPFvPKNS0_15DecidedEnterArgEE");
+    void (*appear)(void *, const void *) = inline_hook("_ZN2nn5swkbd14InlineKeyboard6AppearERKNS0_9AppearArgE");
+    int (*calc)(void *) = inline_hook("_ZN2nn5swkbd14InlineKeyboard4CalcEv");
+    void (*finalize)(void *) = inline_hook("_ZN2nn5swkbd14InlineKeyboard8FinalizeEv");
+    CHECK(init && set_enter && appear && calc && finalize, "inline keyboard hooks are missing");
+    if (!init || !set_enter || !appear || !calc || !finalize) return 1;
+    char keyboard;
+    init(&keyboard, NULL);
+    set_enter(&keyboard, inline_enter);
+    CHECK(calc(&keyboard) == 1, "inline keyboard did not initialize to ready");
+    setenv("DM_KBD", "Kbd", 1);
+    appear(&keyboard, NULL);
+    CHECK(calc(&keyboard) == 3 && inline_enters == 0, "first Calc must report shown before accepting text");
+    CHECK(calc(&keyboard) == 1 && inline_enters == 1, "second Calc must accept text and return to ready");
+    CHECK(calc(&keyboard) == 1 && inline_enters == 1, "inline keyboard must deliver the text once");
+    finalize(&keyboard);
+    unsetenv("DM_KBD");
+
+    printf("%s: %d/%d\n", fails ? "FAILED" : "all passed", checks - fails, checks);
+    return fails != 0;
+}
