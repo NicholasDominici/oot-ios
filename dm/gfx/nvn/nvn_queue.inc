@@ -598,3 +598,13 @@ void nvn_queue_finish(queue_t *q) { sync_t s={0}; nvn_queue_fence(q,&s); nvn_syn
     if(present || copy) mtl_present_wait_texture(present,copy);   // a snapshot present: its copy has run, not the screen (the display link would pace a game that finishes every frame)
 }
 void nvn_queue_forget(queue_t *q) { nvn_queue_finish(q); pthread_mutex_lock(&nq_mu); nq_queue **p=&nq_queues; while(*p && (*p)->serial!=q->serial) p=&(*p)->next; if(*p) { nq_queue *old=*p; *p=old->next; nq_put(old->tail); free(old); } pthread_mutex_unlock(&nq_mu); }
+void nvn_queue_finish_all(void) {
+    uint64_t serials[32]; int n = 0;
+    pthread_mutex_lock(&nq_mu);
+    for (nq_queue *p = nq_queues; p && n < 32; p = p->next) serials[n++] = p->serial;
+    pthread_mutex_unlock(&nq_mu);
+    for (int i = 0; i < n; i++) {
+        queue_t tmp = {0}; tmp.serial = serials[i];
+        nvn_queue_finish(&tmp);
+    }
+}

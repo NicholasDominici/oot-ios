@@ -67,9 +67,14 @@ private func gameMenuItems() -> [UIMenuElement] {
         upload.subtitle = PrewarmUpload.detail
         items.append(UIMenu(options: .displayInline, children: [upload]))
     }
-    // First, above the layout and the settings: it is the one mid-game action a player reaches for often
+    // First, above the layout and the settings: Save States (Switch-style screenshot gallery + Quick Save/Load) and Take Screenshot
+    let ssOpen = UIAction(title: "Save States", image: UIImage(systemName: "square.stack.3d.up.fill")) { _ in front_savestates_open() }
+    let ssQuickSave = UIAction(title: "Quick Save", image: UIImage(systemName: "bookmark.fill")) { _ in front_savestate_quick_save() }
+    var quickInfo = dm_ss_slot_info_t()
+    let hasQuick = dm_ss_get_slot_info(0, &quickInfo) != 0 && quickInfo.occupied != 0 && quickInfo.live_session != 0
+    let ssQuickLoad = UIAction(title: "Quick Load", image: UIImage(systemName: "arrow.counterclockwise.circle.fill"), attributes: hasQuick ? [] : [.disabled]) { _ in front_savestate_quick_load() }
     let shot = UIAction(title: GameMenuText.screenshot.text, image: UIImage(systemName: "camera")) { _ in front_screenshot_take() }
-    items.insert(UIMenu(options: .displayInline, children: [shot]), at: 0)
+    items.insert(UIMenu(options: .displayInline, children: [ssOpen, ssQuickSave, ssQuickLoad, shot]), at: 0)
     return items
 }
 

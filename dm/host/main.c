@@ -146,6 +146,12 @@ static void host_preload(int argc, char **argv) {
     load_modules(argv[1], names, n);
     dm_exl_fake_rtld();   // with a mod code plugin among the modules: the stand-in rtld its module walk expects below main (hle_exl.c)
     dm_cheats_init();   // the Atmosphère cheat files for this build (hle_cheats.c): picked by first 16 hex digits of main's build ID, which the loader knows now
+    {
+        void dm_ss_init(const char *dir, const char *title_id, const char *game_title);
+        char tid[24];
+        snprintf(tid, sizeof tid, "%016llX", (unsigned long long)DM_GAME_PROGRAM_ID);
+        dm_ss_init(NULL, tid, DM_GAME_NAME);
+    }
     dm_sdk_major();   // logs the SDK version, which SDK-dependent behaviour follows (loader.c)
     uint64_t ta = now_ns();
     probe_install();   // DM_PROBE probes (for diagnostics)

@@ -29876,6 +29876,10 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
     present_pipeline(layer.pixelFormat, present_route(src.pixelFormat, layer.pixelFormat));   // Same as the original path: the first frame compiles the pipeline before taking the drawable
     if (g_grab_cb) grab_present(src, crop, layer.drawableSize);   // Game picture needed by the whole-window screenshot (peek without the lock first; the real take locks inside the function)
     if (atomic_load_explicit(&g_cap_pending, memory_order_acquire)) grab_capture(src, crop);   // Clean native-resolution screenshot (dm_gfx_capture_next)
+    {
+        extern void mtl_ss_note_present_tex(id<MTLTexture> tex, const int crop[4]);
+        mtl_ss_note_present_tex(src, crop);
+    }
     uint64_t dt0 = now_ns();
     id<CAMetalDrawable> dr = supplied ? supplied : [layer nextDrawable];
     if (!supplied) g_drawable_ns += now_ns() - dt0;
@@ -31678,4 +31682,18 @@ void mem_census(const char *why) { @autoreleasepool {
 } }
 #include "nvn_capture.inc"   // DM_NVN_CAPTURE (one frame for dm/gfx/tests/nvn_replay)
 #include "nvn_ndve.inc"      // DM_NDVE_ENGINE (nn::ndve's movie network)
+
+// Save-state helpers exposed to nvn_savestate.m
+void mtl_ss_device_and_queue(id<MTLDevice> *dev_out, id<MTLCommandQueue> *q_out) {
+    if (!g_dev) mtl_init();
+    if (dev_out) *dev_out = g_dev;
+    if (q_out) *q_out = g_q;
+}
+void mtl_ss_invalidate_after_restore(void) {
+    atomic_fetch_add(&g_pool_gen, 1);
+    os_unfair_lock_lock(&g_rmu);
+    g_treg_ep++;
+    os_unfair_lock_unlock(&g_rmu);
+    own_epoch();
+}
 #pragma clang attribute pop

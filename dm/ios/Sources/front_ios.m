@@ -820,6 +820,39 @@ void front_screenshot_take(void) {
     });
 }
 
+// Save States (Switch Online-inspired screenshot gallery + Quick Save / Quick Load)
+#include "hle_savestate.h"
+extern void dm_savestates_present_vc(void *hostVC, const char *title);
+
+static void ss_ios_toast_cb(int slot, int is_load, int ok, const char *msg, void *user) {
+    (void)slot; (void)is_load; (void)user;
+    NSString *text = msg && *msg ? @(msg) : (ok ? @"Done" : @"Failed");
+    dispatch_async(dispatch_get_main_queue(), ^{
+        shot_toast(text, 0);
+    });
+}
+
+void front_savestates_open(void) {
+    if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ front_savestates_open(); }); return; }
+    if (!g_root) return;
+    NSString *title = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleDisplayName"] ?: @"Save States";
+    dm_savestates_present_vc((__bridge void *)g_root, title.UTF8String);
+}
+
+void front_savestate_quick_save(void) {
+    if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ front_savestate_quick_save(); }); return; }
+    shot_toast(@"Quick Saving…", 1);
+    if (!dm_ss_request_save(DM_SS_QUICK_SLOT, ss_ios_toast_cb, NULL)) {
+        shot_toast(@"Save busy", 0);
+    }
+}
+
+void front_savestate_quick_load(void) {
+    if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ front_savestate_quick_load(); }); return; }
+    shot_toast(@"Loading Quick Save…", 1);
+    dm_ss_request_load(DM_SS_QUICK_SLOT, ss_ios_toast_cb, NULL);
+}
+
 // Save write failed (most likely the phone's storage is full): show a notice on the main thread without blocking the game. hle_fs.c calls this when a save transaction is refused or a mount has to fall back to read-only;
 // the iOS front end used not to implement it, so there was only a log line and the player never learned that progress was not being saved
 void front_save_failed(int err) {

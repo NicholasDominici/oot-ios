@@ -104,7 +104,8 @@ static pthread_mutex_t g_gfz_mu = PTHREAD_MUTEX_INITIALIZER; static unsigned g_g
 enum {
     GFZ_APPLET = 1u << DM_CLOCK_APPLET,
     GFZ_MAC_FOCUS = 1u << DM_CLOCK_MAC_FOCUS,
-    GFZ_PARK_MASK = GFZ_APPLET | GFZ_MAC_FOCUS,
+    GFZ_SAVESTATE = 1u << DM_CLOCK_SAVESTATE,
+    GFZ_PARK_MASK = GFZ_APPLET | GFZ_MAC_FOCUS | GFZ_SAVESTATE,
     GFZ_WAIT_MASK = (1u << 1) | (1u << 3) | (1u << 4) | GFZ_PARK_MASK,
 };
 static pthread_cond_t g_gfz_cv = PTHREAD_COND_INITIALIZER; static _Atomic unsigned g_gfz_wait;
@@ -137,6 +138,26 @@ void guest_clock_freeze_for(int reason, int on) {
     pthread_mutex_unlock(&g_gfz_mu);
 }
 void guest_clock_freeze(int on) { guest_clock_freeze_for(0, on); }
+void dm_clock_ss_save(uint64_t *guest_ns_out, uint64_t *frame_out) {
+    pthread_mutex_lock(&g_gfz_mu);
+    if (guest_ns_out) *guest_ns_out = guest_ns();
+    if (frame_out) *frame_out = atomic_load(&g_guest_frame);
+    pthread_mutex_unlock(&g_gfz_mu);
+}
+void dm_clock_ss_restore(uint64_t saved_guest_ns, uint64_t saved_frame) {
+    pthread_mutex_lock(&g_gfz_mu);
+    atomic_store(&g_guest_frame, saved_frame);
+    if (atomic_load(&g_gdet_on)) {
+        atomic_store(&g_gdet, saved_guest_ns);
+    }
+    if (atomic_load(&g_gfz)) {
+        atomic_store(&g_gfrozen, saved_guest_ns);
+    } else {
+        uint64_t now = now_ns();
+        atomic_store(&g_glag, now >= saved_guest_ns ? now - saved_guest_ns : 0);
+    }
+    pthread_mutex_unlock(&g_gfz_mu);
+}
 // Entropy source: true random by default (arc4random); with DM_DETCLOCK on it becomes a fixed-seed splitmix64 stream (so that replay pictures are byte-for-byte comparable, the camp blue fire particles differed between two passes).
 // The two outlets (libc getentropy, svc GetInfo RandomEntropy) share one stream; the call count is reported in the log (first call and every 1000 calls)
 static _Atomic uint64_t g_detrng = 0x5357444554524e47ull; static _Atomic uint64_t g_detrng_n;

@@ -490,6 +490,8 @@ $(B)/t_pause: t_pause.c t_condvar_stub.c ../hle_thread.c ../dm.h $(GAME_H) | $(B
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -DDM_TEST_MODULE_OF -I.. $(GINC) -o $@ t_pause.c t_condvar_stub.c
 $(B)/t_pause_stress: t_pause_stress.c t_condvar_stub.c ../hle_thread.c ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -DDM_TEST_MODULE_OF -I.. $(GINC) -o $@ t_pause_stress.c t_condvar_stub.c
+$(B)/t_savestate: t_savestate.c t_condvar_stub.c ../hle_savestate.c ../hle_savestate.h ../hle_thread.c ../hle_os.c ../entry.S ../dm.h $(GAME_H) | $(B)
+	$(CLANG) -O1 -g -Wall -Wno-unused-function -DDM_TEST_MODULE_OF -DDM_TEST_GUEST_CLOCK -DDM_TEST_REAL_CTX -DDM_TEST_THREAD_ENTER -I.. $(GINC) -o $@ t_savestate.c t_condvar_stub.c ../entry.S -lcompression
 .PHONY: preempt
 preempt: $(B)/t_preempt
 	$(B)/t_preempt

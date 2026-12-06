@@ -14,6 +14,17 @@ bundled third-party license notices (`dm/third_party/README.md`).
     `ETag` validation and an offline procedural vector fallback.
   - Enlarges the anchored dynamic left stick (`+17%`) and expands right-stick
     camera swipe to the right half of the touch pad.
+- **Save States ("Suspend Points")** (`dm/host/hle_savestate.h`,
+  `dm/host/hle_savestate.c`, `dm/host/entry.S`, `dm/gfx/nvn/nvn_savestate.m`,
+  `dm/ios/Sources/DmSaveStatesView.swift`, `dm/host/savestate_mac.h`, plus host
+  kernel/thread/clock/FS/NVN hooks and unit/GPU tests `dm/host/tests/t_savestate.c`
+  and `dm/gfx/tests/t_savestate_nvn.m`):
+  - Full Stop-the-World snapshot and instant in-session resume of guest ARM64
+    registers, LZ4-compressed resident guest memory (in-place diff restore to keep
+    zero-copy Metal pools coherent), Horizon threads/waits/clock, Metal VRAM
+    render targets, and APFS `clonefile` save directories.
+  - Switch Online–inspired screenshot gallery UI on iOS/iPadOS/Duo (SwiftUI) and
+    macOS (AppKit HUD + `States` menu shortcuts).
 - **Standalone Ocarina of Time documentation** (`README.md`, `docs/PROVENANCE.md`)
   focused on building and running `0400486024DEC000` (`v131072` / 1.1.1) on
   iPhone, iPhone Duo, iPad, and Apple Silicon Mac.

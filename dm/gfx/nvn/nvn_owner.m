@@ -906,3 +906,30 @@ int own_check_locked(char *why, size_t n) {
     CFRelease(live); CFRelease(ghost);
     return ok;
 }
+
+// Save-state helper: enumerate every live, deduplicated MTLTexture tracked by nvn_owner.
+void own_ss_enum_live_textures(void (*cb)(id<MTLTexture> tex, void *ctx), void *ctx) {
+    if (!cb) return;
+    pthread_mutex_lock(&g_smu);
+    CFMutableSetRef seen = CFSetCreateMutable(NULL, 0, NULL);
+    for (uint32_t i = 0; i < g_by_serial.cap; i++) {
+        void *v = g_by_serial.vals[i];
+        if (!v || CFSetContainsValue(seen, v)) continue;
+        id obj = (__bridge id)v;
+        if ([obj conformsToProtocol:@protocol(MTLTexture)]) {
+            CFSetAddValue(seen, v);
+            cb((id<MTLTexture>)obj, ctx);
+        }
+    }
+    for (uint32_t i = 0; i < g_alias.cap; i++) {
+        void *v = g_alias.vals[i];
+        if (!v || CFSetContainsValue(seen, v)) continue;
+        id obj = (__bridge id)v;
+        if ([obj conformsToProtocol:@protocol(MTLTexture)]) {
+            CFSetAddValue(seen, v);
+            cb((id<MTLTexture>)obj, ctx);
+        }
+    }
+    CFRelease(seen);
+    pthread_mutex_unlock(&g_smu);
+}

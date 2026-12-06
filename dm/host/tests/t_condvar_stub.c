@@ -26,5 +26,10 @@ __thread uint64_t dm_clock_reads;   // guest clock reads per thread (hle_os.c in
 #endif
 __thread _Atomic int dm_host_work;   // referenced by hle_thread.c; in the host it is defined in hle_nvn.c
 #ifndef DM_TEST_REAL_THREAD
-pthread_key_t g_key18;   // read by hle_thread.c's SVC entry and pause signal; in the host it is defined in loader.c (never created here: those paths do not run)
+pthread_key_t g_key18, g_keytls, g_keytlr;   // read by hle_thread.c's SVC entry and pause signal; in the host they are defined in loader.c
+#endif
+#ifndef DM_TEST_REAL_CTX
+int dm_ctx_capture(void *ctx) { (void)ctx; return 0; }
+__attribute__((noreturn)) void dm_ctx_restore(const void *ctx) { (void)ctx; abort(); }
+__attribute__((noreturn)) void dm_stack_call(void *st, void (*fn)(void *), void *arg) { (void)st; (void)fn; (void)arg; abort(); }
 #endif
