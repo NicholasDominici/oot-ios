@@ -30,11 +30,13 @@
 
     _imgView = [[NSImageView alloc] initWithFrame:self.bounds];
     _imgView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-    _imgView.imageScaling = NSImageScaleProportionallyUpOrDown;
+    _imgView.imageScaling = NSImageScaleAxesIndependently;
+    _imgView.wantsLayer = YES;
+    _imgView.layer.contentsGravity = kCAGravityResizeAspectFill;
     [self addSubview:_imgView];
 
     // Dark gradient scrim at bottom
-    NSView *scrim = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, 54)];
+    NSView *scrim = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, 58)];
     scrim.autoresizingMask = NSViewWidthSizable | NSViewMaxYMargin;
     scrim.wantsLayer = YES;
     CAGradientLayer *grad = [CAGradientLayer layer];
@@ -53,29 +55,35 @@
     _badge.font = [NSFont systemFontOfSize:10 weight:NSFontWeightHeavy];
     _badge.textColor = NSColor.whiteColor;
     _badge.wantsLayer = YES;
-    _badge.layer.cornerRadius = 6;
+    _badge.layer.cornerRadius = 8;
     _badge.layer.masksToBounds = YES;
     _badge.alignment = NSTextAlignmentCenter;
-    _badge.frame = NSMakeRect(8, frame.size.height - 26, 54, 18);
+    _badge.frame = NSMakeRect(8, frame.size.height - 25, 54, 16);
     _badge.autoresizingMask = NSViewMaxXMargin | NSViewMinYMargin;
     [self addSubview:_badge];
 
     _livePill = [NSTextField labelWithString:@"● LIVE"];
-    _livePill.font = [NSFont systemFontOfSize:9 weight:NSFontWeightBold];
+    _livePill.font = [NSFont systemFontOfSize:9.5 weight:NSFontWeightBold];
     _livePill.textColor = [NSColor colorWithRed:0.35 green:0.95 blue:0.58 alpha:1.0];
     _livePill.wantsLayer = YES;
     _livePill.layer.backgroundColor = [NSColor colorWithWhite:0 alpha:0.65].CGColor;
-    _livePill.layer.cornerRadius = 6;
+    _livePill.layer.cornerRadius = 8;
     _livePill.layer.masksToBounds = YES;
     _livePill.alignment = NSTextAlignmentCenter;
-    _livePill.frame = NSMakeRect(68, frame.size.height - 26, 48, 18);
+    _livePill.frame = NSMakeRect(67, frame.size.height - 25, 48, 16);
     _livePill.autoresizingMask = NSViewMaxXMargin | NSViewMinYMargin;
     [self addSubview:_livePill];
 
     _moreBtn = [NSButton buttonWithTitle:@"•••" target:self action:@selector(showCardMenu:)];
-    _moreBtn.bezelStyle = NSBezelStyleInline;
-    _moreBtn.font = [NSFont systemFontOfSize:11 weight:NSFontWeightBold];
-    _moreBtn.frame = NSMakeRect(frame.size.width - 36, frame.size.height - 27, 28, 20);
+    _moreBtn.bordered = NO;
+    _moreBtn.wantsLayer = YES;
+    _moreBtn.layer.backgroundColor = [NSColor colorWithWhite:0 alpha:0.62].CGColor;
+    _moreBtn.layer.cornerRadius = 8;
+    _moreBtn.attributedTitle = [[NSAttributedString alloc] initWithString:@"•••" attributes:@{
+        NSFontAttributeName: [NSFont systemFontOfSize:10 weight:NSFontWeightBold],
+        NSForegroundColorAttributeName: NSColor.whiteColor,
+    }];
+    _moreBtn.frame = NSMakeRect(frame.size.width - 34, frame.size.height - 25, 26, 16);
     _moreBtn.autoresizingMask = NSViewMinXMargin | NSViewMinYMargin;
     [self addSubview:_moreBtn];
 
@@ -202,7 +210,7 @@
 }
 
 - (instancetype)init {
-    NSRect r = NSMakeRect(0, 0, 860, 440);
+    NSRect r = NSMakeRect(0, 0, 860, 368);
     self = [super initWithContentRect:r
                             styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskUtilityWindow | NSWindowStyleMaskHUDWindow
                               backing:NSBackingStoreBuffered
@@ -224,29 +232,29 @@
     hdr.textColor = NSColor.whiteColor;
     hdr.wantsLayer = YES;
     hdr.layer.backgroundColor = [NSColor colorWithRed:0.90 green:0.08 blue:0.14 alpha:1.0].CGColor;
-    hdr.layer.cornerRadius = 7;
+    hdr.layer.cornerRadius = 9;
     hdr.layer.masksToBounds = YES;
     hdr.alignment = NSTextAlignmentCenter;
-    hdr.frame = NSMakeRect(20, 396, 122, 22);
+    hdr.frame = NSMakeRect(16, 328, 122, 18);
     [bg addSubview:hdr];
 
     _statusLabel = [NSTextField labelWithString:@"Click any screenshot to hop straight back in, or click an empty slot to save."];
     _statusLabel.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
     _statusLabel.textColor = [NSColor colorWithWhite:1 alpha:0.78];
-    _statusLabel.frame = NSMakeRect(154, 398, 520, 18);
+    _statusLabel.frame = NSMakeRect(150, 329, 520, 17);
     [bg addSubview:_statusLabel];
 
     NSButton *newBtn = [NSButton buttonWithTitle:@"+ Quick Save" target:self action:@selector(quickSavePressed:)];
     newBtn.bezelStyle = NSBezelStyleRounded;
-    newBtn.frame = NSMakeRect(720, 392, 120, 28);
+    newBtn.frame = NSMakeRect(724, 323, 120, 28);
     [bg addSubview:newBtn];
 
     _cards = [NSMutableArray array];
-    const CGFloat pad = 16, gap = 14, cw = 196, ch = 166;
+    const CGFloat pad = 16, gap = 14, cw = 196, ch = 132;
     for (int i = 0; i < DM_SS_MAX_SLOTS; i++) {
         int col = i % 4, row = i / 4;
         CGFloat x = pad + col * (cw + gap);
-        CGFloat y = 374 - (row + 1) * ch - row * gap;
+        CGFloat y = 304 - (row + 1) * ch - row * gap;
         DmSaveSlotCardView *card = [[DmSaveSlotCardView alloc] initWithFrame:NSMakeRect(x, y, cw, ch)];
         __weak DmSaveStatesPanel *weakSelf = self;
         card.onHopIn = ^(int slot) { [weakSelf doLoad:slot]; };

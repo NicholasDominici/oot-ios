@@ -192,7 +192,8 @@ private struct SlotScreenshotCard: View {
                             .scaleEffect(1.1)
                     }
                 }
-                .aspectRatio(16.0 / 10.0, contentMode: .fit)
+                .frame(maxWidth: .infinity)
+                .aspectRatio(16.0 / 10.0, contentMode: .fill)
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -223,97 +224,106 @@ private struct SlotScreenshotCard: View {
                     }
                 } label: {
                     Image(systemName: "ellipsis.circle.fill")
-                        .font(.system(size: 20, weight: .semibold))
+                        .font(.system(size: 18, weight: .semibold))
                         .symbolRenderingMode(.palette)
-                        .foregroundStyle(.white, Color.black.opacity(0.55))
-                        .padding(8)
+                        .foregroundStyle(.white, Color.black.opacity(0.60))
+                        .padding(7)
                 }
+                .fixedSize()
             }
         }
     }
 
     @ViewBuilder
     private var occupiedContent: some View {
-        ZStack {
-            if !slot.thumbPath.isEmpty, let uiImg = UIImage(contentsOfFile: slot.thumbPath) {
-                Image(uiImage: uiImg)
-                    .resizable()
-                    .scaledToFill()
-            } else {
+        GeometryReader { cardGeo in
+            ZStack {
+                if !slot.thumbPath.isEmpty, let uiImg = UIImage(contentsOfFile: slot.thumbPath) {
+                    Image(uiImage: uiImg)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: cardGeo.size.width, height: cardGeo.size.height)
+                        .clipped()
+                } else {
+                    LinearGradient(
+                        colors: [Color(white: 0.16), Color(white: 0.08)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                    Image(systemName: "gamecontroller.fill")
+                        .font(.system(size: 28))
+                        .foregroundStyle(.white.opacity(0.25))
+                }
+
+                // Bottom gradient scrim for crisp typography
                 LinearGradient(
-                    colors: [Color(white: 0.16), Color(white: 0.08)],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
+                    colors: [.clear, .clear, Color.black.opacity(0.84)],
+                    startPoint: .top,
+                    endPoint: .bottom
                 )
-                Image(systemName: "gamecontroller.fill")
-                    .font(.system(size: 28))
-                    .foregroundStyle(.white.opacity(0.25))
-            }
 
-            // Bottom gradient scrim for crisp typography
-            LinearGradient(
-                colors: [.clear, .clear, Color.black.opacity(0.82)],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-
-            VStack {
-                HStack(spacing: 6) {
-                    Text(slot.id == 0 ? "QUICK" : "SLOT \(slot.id)")
-                        .font(.system(size: 10, weight: .heavy, design: .rounded))
-                        .tracking(0.8)
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(accentColor.opacity(0.92), in: Capsule())
-
-                    if slot.liveSession {
-                        HStack(spacing: 4) {
-                            Circle()
-                                .fill(Color(red: 0.25, green: 0.92, blue: 0.52))
-                                .frame(width: 6, height: 6)
-                            Text("LIVE")
-                                .font(.system(size: 9, weight: .bold, design: .rounded))
-                                .foregroundStyle(.white)
-                        }
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3)
-                        .background(Color.black.opacity(0.55), in: Capsule())
-                    }
-                    Spacer()
-                }
-                .padding([.top, .leading], 8)
-                .padding(.trailing, 34)
-
-                Spacer()
-
-                HStack(alignment: .bottom) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(slot.relativeTime.isEmpty ? slot.label : slot.relativeTime)
-                            .font(.system(size: 12, weight: .semibold))
+                VStack {
+                    HStack(spacing: 5) {
+                        Text(slot.id == 0 ? "QUICK" : "SLOT \(slot.id)")
+                            .font(.system(size: 10, weight: .heavy, design: .rounded))
+                            .tracking(0.6)
                             .foregroundStyle(.white)
-                            .lineLimit(1)
-                        if !slot.sizeText.isEmpty {
-                            Text(slot.sizeText)
-                                .font(.system(size: 10, weight: .medium, design: .monospaced))
-                                .foregroundStyle(.white.opacity(0.72))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(accentColor.opacity(0.94), in: Capsule())
+                            .fixedSize()
+
+                        if slot.liveSession {
+                            HStack(spacing: 4) {
+                                Circle()
+                                    .fill(Color(red: 0.25, green: 0.92, blue: 0.52))
+                                    .frame(width: 6, height: 6)
+                                Text("LIVE")
+                                    .font(.system(size: 9, weight: .bold, design: .rounded))
+                                    .foregroundStyle(.white)
+                            }
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(Color.black.opacity(0.60), in: Capsule())
+                            .fixedSize()
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding([.top, .leading], 8)
+                    .padding(.trailing, 32)
+
+                    Spacer(minLength: 0)
+
+                    HStack(alignment: .bottom, spacing: 6) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(slot.relativeTime.isEmpty ? slot.label : slot.relativeTime)
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                            if !slot.sizeText.isEmpty {
+                                Text(slot.sizeText)
+                                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(.white.opacity(0.75))
+                                    .lineLimit(1)
+                            }
+                        }
+                        Spacer(minLength: 0)
+                        if slot.liveSession {
+                            HStack(spacing: 3) {
+                                Image(systemName: "play.fill")
+                                    .font(.system(size: 8.5, weight: .bold))
+                                Text("Hop In")
+                                    .font(.system(size: 10.5, weight: .bold))
+                            }
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(Color.white, in: Capsule())
+                            .fixedSize()
                         }
                     }
-                    Spacer()
-                    if slot.liveSession {
-                        HStack(spacing: 4) {
-                            Image(systemName: "play.fill")
-                                .font(.system(size: 9, weight: .bold))
-                            Text("Hop In")
-                                .font(.system(size: 11, weight: .bold))
-                        }
-                        .foregroundStyle(.black)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(Color.white, in: Capsule())
-                    }
+                    .padding(9)
                 }
-                .padding(10)
             }
         }
     }
@@ -389,6 +399,8 @@ struct DmSaveStatesView: View {
                                 .padding(.vertical, 8)
                                 .background(Color(red: 0.90, green: 0.08, blue: 0.14), in: Capsule())
                         }
+                        .buttonStyle(.plain)
+                        .fixedSize()
                         .disabled(store.busySlot != nil)
 
                         Button(action: dismiss) {
@@ -398,6 +410,7 @@ struct DmSaveStatesView: View {
                                 .frame(width: 34, height: 34)
                                 .background(Color.white.opacity(0.16), in: Circle())
                         }
+                        .buttonStyle(.plain)
                     }
                     .padding(.horizontal, 20)
                     .padding(.top, 16)
@@ -418,7 +431,7 @@ struct DmSaveStatesView: View {
                                         onOverwrite: { store.save(slot: 0) },
                                         onDelete: { store.delete(slot: 0) }
                                     )
-                                    .frame(maxWidth: isWide ? 280 : .infinity)
+                                    .frame(width: isWide ? 240 : nil)
                                 }
                             }
 
