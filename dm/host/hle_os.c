@@ -105,7 +105,7 @@ enum {
     GFZ_APPLET = 1u << DM_CLOCK_APPLET,
     GFZ_MAC_FOCUS = 1u << DM_CLOCK_MAC_FOCUS,
     GFZ_SAVESTATE = 1u << DM_CLOCK_SAVESTATE,
-    GFZ_PARK_MASK = GFZ_APPLET | GFZ_MAC_FOCUS | GFZ_SAVESTATE,
+    GFZ_PARK_MASK = GFZ_APPLET | GFZ_MAC_FOCUS,
     GFZ_WAIT_MASK = (1u << 1) | (1u << 3) | (1u << 4) | GFZ_PARK_MASK,
 };
 static pthread_cond_t g_gfz_cv = PTHREAD_COND_INITIALIZER; static _Atomic unsigned g_gfz_wait;

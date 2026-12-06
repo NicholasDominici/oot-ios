@@ -1991,19 +1991,22 @@ int dm_thr_ss_stop_world(dm_ss_world_t *out) {
     uint64_t t0 = now_ns();
     for (;;) {
         int pending = 0;
+        pthread_t to_sig[256];
+        int n_sig = 0;
         for (thr_t *t = g_all; t; t = t->all) {
             if (t == me || t->exited || t->host_owned) continue;
             if (t->paused || t->wkind != 0 || t->ss_parked || !t->started) continue;
             pending++;
-            if (t->pt && !(atomic_load(&t->svc_state) & 1) && !t->sleeping) {
-                pthread_t pt = t->pt;
-                g_unlock();
-                pthread_kill(pt, SIGUSR2);
-                g_lock();
-                break;   // re-scan g_all after re-acquiring G
+            if (t->pt && !(atomic_load(&t->svc_state) & 1) && !t->sleeping && n_sig < 256) {
+                to_sig[n_sig++] = t->pt;
             }
         }
         if (!pending) break;
+        if (n_sig > 0) {
+            g_unlock();
+            for (int i = 0; i < n_sig; i++) pthread_kill(to_sig[i], SIGUSR2);
+            g_lock();
+        }
         if (now_ns() - t0 > 3000000000ull) {
             LOG("[RED] savestate: stop-the-world timed out with %d thread(s) still running", pending);
             g_unlock();
