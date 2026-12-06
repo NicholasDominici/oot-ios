@@ -31855,11 +31855,9 @@ int mtl_ss_restore_registries(const uint8_t *buf, size_t len, int is_cold_boot) 
         }
     }
 
-    // 2. On cold boot, clear stale title-screen texture/alias caches while preserving external
-    //    swapchain textures (serial >= 1<<62) so saved textures/serials re-populate cleanly.
-    if (is_cold_boot) {
-        own_ss_clear_for_cold_boot();
-    }
+    // 2. Always clear stale texture/alias caches (both same-session scene transitions and cold boot)
+    //    while preserving external swapchain textures (serial >= 1<<62) so saved textures/serials re-populate cleanly.
+    own_ss_clear_for_cold_boot();
 
     // 3. Clear & replay texture and sampler descriptor registrations
     os_unfair_lock_lock(&g_rmu);
