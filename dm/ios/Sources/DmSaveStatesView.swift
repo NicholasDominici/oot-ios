@@ -193,7 +193,7 @@ private struct SlotScreenshotCard: View {
                     }
                 }
                 .frame(maxWidth: .infinity)
-                .aspectRatio(16.0 / 10.0, contentMode: .fill)
+                .aspectRatio(16.0 / 10.0, contentMode: .fit)
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
