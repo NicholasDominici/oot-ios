@@ -22,9 +22,10 @@ Built on **[seedds/nxnative](https://github.com/seedds/nxnative)** (snapshot `39
   - `+17%` anchored dynamic left stick and right-half camera swipe
   - Duo inner-display gyro (`deviceMotionBody`) and Switch 2 / PlayStation / Xbox / MFi physical controller & keyboard support
 - **Save States**:
-  - Minimal floating screenshot strip anchored along the bottom of the live game: tap any screenshot to resume, tap a `+` slot to save, press and hold to overwrite or delete, or tap the game above to dismiss
+  - Minimal floating screenshot strip anchored along the bottom of the live game: tap any screenshot to resume, tap `+` to save, press and hold to overwrite or delete, or tap the game above to dismiss
+  - Full gamepad navigation: press `ZL + ZR + Minus` on any controller to toggle the strip (gameplay input is locked while open), D-pad / Left Stick to focus cards, `A` to resume or save, hold `A` (or press `X`/`Y`) for Overwrite/Delete, `B` to dismiss
   - Full Stop-the-World snapshot and in-place LZ4-compressed restore of all guest ARM64 thread contexts, resident memory (preserving zero-copy Metal pools), Horizon kernel wait objects, monotonic guest clock, Metal render-target/GPU-writable VRAM textures, and APFS zero-copy (`clonefile`) `Documents/save` state
-  - Accessible from the in-game menu on iPhone/iPad/Duo (`Save States`) and the `States` menu on macOS (`⌘⇧L`)
+  - Accessible from the in-game menu on iPhone/iPad/Duo (`Save States`), the `States` menu on macOS (`⌘⇧L`), or `ZL + ZR + Minus` on any controller
   - Note: instant full-state resume currently operates within the running session (thumbnails, slot metadata, and APFS save snapshots persist on disk across launches; cold-boot cross-launch full-memory resume is planned as a follow-up)
 - **iCloud Drive save sync** and **local Files/Finder saves** (`Documents/save`)
 

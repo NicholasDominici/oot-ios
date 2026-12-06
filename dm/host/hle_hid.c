@@ -68,17 +68,21 @@ static void shake_note(void) {
     if (on) { if (t >= atomic_load(&g_shake_end)) atomic_store(&g_shake_t0, t); atomic_store(&g_shake_end, UINT64_MAX); }
     else { uint64_t t0 = atomic_load(&g_shake_t0); atomic_store(&g_shake_end, t0 + ((t - t0) / SHAKE_CYCLE_NS + 1) * SHAKE_CYCLE_NS); }
 }
+__attribute__((weak)) void dm_ss_check_pad_shortcut(uint64_t raw_buttons) { (void)raw_buttons; }
 void dm_input_set(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
     uint64_t old = atomic_exchange(&g_btn, buttons); atomic_fetch_or(&g_latch, buttons & ~old); atomic_fetch_or(&g_peek_latch, buttons & ~old); atomic_store(&g_axes, pack(lx, ly, rx, ry));
     shake_note();
+    dm_ss_check_pad_shortcut(buttons);
 }
 void dm_pad_set_player(int p, uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
     if (p < 0 || p >= DM_PLAYERS) return;
     uint64_t old = atomic_exchange(&g_pad_btn[p], buttons); atomic_fetch_or(&g_pad_latch[p], buttons & ~old); atomic_fetch_or(&g_peek_latch, buttons & ~old); atomic_store(&g_pad_axes[p], pack(lx, ly, rx, ry));
     if (!p) shake_note();
+    dm_ss_check_pad_shortcut(buttons);
 }
 static int32_t pick(int32_t a, int32_t b);
 static int32_t ax(uint64_t v, int i);
+static _Atomic uint64_t g_joy_btn[DM_PLAYERS][2], g_joy_axes[DM_PLAYERS][2];
 void dm_input_hold(int on) {
     if (atomic_exchange(&g_hold, on) == on) return;
     atomic_store(&g_latch, 0); atomic_store(&g_sc_latch, 0); for (int p = 0; p < DM_PLAYERS; p++) atomic_store(&g_pad_latch[p], 0);   // a press made for the applet is not the game's
@@ -86,7 +90,14 @@ void dm_input_hold(int on) {
 void dm_input_peek(uint64_t *buttons, int32_t axes[4]) {
     uint64_t b = atomic_load(&g_btn) | atomic_load(&g_sc_btn) | atomic_exchange(&g_peek_latch, 0), k = atomic_load(&g_axes), c = atomic_load(&g_sc_axes);
     for (int i = 0; i < 4; i++) axes[i] = pick(ax(k, i), ax(c, i));
-    for (int p = 0; p < DM_PLAYERS; p++) { b |= atomic_load(&g_pad_btn[p]); uint64_t v = atomic_load(&g_pad_axes[p]); for (int i = 0; i < 4; i++) axes[i] = pick(axes[i], ax(v, i)); }
+    for (int p = 0; p < DM_PLAYERS; p++) {
+        b |= atomic_load(&g_pad_btn[p]) | atomic_load(&g_joy_btn[p][0]) | atomic_load(&g_joy_btn[p][1]);
+        uint64_t v = atomic_load(&g_pad_axes[p]);
+        for (int i = 0; i < 4; i++) axes[i] = pick(axes[i], ax(v, i));
+        uint64_t jl = atomic_load(&g_joy_axes[p][0]), jr = atomic_load(&g_joy_axes[p][1]);
+        axes[0] = pick(axes[0], ax(jl, 0)); axes[1] = pick(axes[1], ax(jl, 1));
+        axes[2] = pick(axes[2], ax(jr, 0)); axes[3] = pick(axes[3], ax(jr, 1));
+    }
     *buttons = b & 0xffffull;
 }
 void dm_pad_set(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) { dm_pad_set_player(0, buttons, lx, ly, rx, ry); }
@@ -480,9 +491,10 @@ void dm_joy_attach(int p, uint32_t sides) {
 }
 void dm_joy_set(int p, int side, uint64_t buttons, int32_t sx, int32_t sy) {
     if (p < 0 || p >= DM_PLAYERS || (side != 0 && side != 1)) return;
-    uint64_t old = atomic_exchange(&g_joy_btn[p][side], buttons); atomic_fetch_or(&g_joy_latch[p][side], buttons & ~old);
+    uint64_t old = atomic_exchange(&g_joy_btn[p][side], buttons); atomic_fetch_or(&g_joy_latch[p][side], buttons & ~old); atomic_fetch_or(&g_peek_latch, buttons & ~old);
     atomic_store(&g_joy_axes[p][side], pack(sx, sy, 0, 0));
     uint64_t l = atomic_load(&g_joy_btn[p][0]), r = atomic_load(&g_joy_btn[p][1]);
+    dm_ss_check_pad_shortcut(l | r);
     if (joy_active(p) && joy_split(p) &&
         (l & DM_BTN_L) && !(l & (DM_BTN_LSL | DM_BTN_LSR)) &&
         (r & DM_BTN_R) && !(r & (DM_BTN_RSL | DM_BTN_RSR))) {

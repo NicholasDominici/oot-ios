@@ -2356,6 +2356,7 @@ void front_run(void (*guest)(void)) {
         reassign.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
         [[bar insertItemWithTitle:@"Controls" action:nil keyEquivalent:@"" atIndex:bar.numberOfItems - 1] setSubmenu:controls];
         g_ss_target = [DmSaveStatesMenuTarget new];
+        dm_ss_register_toggle_cb(ss_mac_toggle_from_pad);
         NSMenu *statesMenu = [[NSMenu alloc] initWithTitle:@"States"];
         NSMenuItem *ssGal = [statesMenu addItemWithTitle:@"Save States…" action:@selector(openGallery:) keyEquivalent:@"l"];
         ssGal.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;

@@ -26,6 +26,8 @@
 
 void dm_gamepad_active(void);
 void dm_gamepad_inactive(void);
+void front_savestates_toggle(void);
+#include "hle_savestate.h"
 #import "DmLayout.h"
 #import "DmGameMenu.h"
 #import "DmRotation.h"
@@ -220,6 +222,7 @@ static void launcher_done(void) { [g_root startGame]; }
     [self.view setNeedsLayout]; [self.view layoutIfNeeded];
     UIApplication.sharedApplication.idleTimerDisabled = YES;
     tv_attach();   // a TV connected while the launcher showed
+    dm_ss_register_toggle_cb(front_savestates_toggle);
     front_ios_boot();
 }
 - (void)viewDidLayoutSubviews {
@@ -820,15 +823,23 @@ void front_screenshot_take(void) {
     });
 }
 
-// Save States (minimal screenshot gallery)
+// Save States (minimal floating screenshot strip with gamepad navigation)
 #include "hle_savestate.h"
 extern void dm_savestates_present_vc(void *hostVC, const char *title);
+extern void dm_savestates_toggle_vc(void *hostVC, const char *title);
 
 void front_savestates_open(void) {
     if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ front_savestates_open(); }); return; }
     if (!g_root) return;
     NSString *title = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleDisplayName"] ?: @"Save States";
     dm_savestates_present_vc((__bridge void *)g_root, title.UTF8String);
+}
+
+void front_savestates_toggle(void) {
+    if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ front_savestates_toggle(); }); return; }
+    if (!g_root) return;
+    NSString *title = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleDisplayName"] ?: @"Save States";
+    dm_savestates_toggle_vc((__bridge void *)g_root, title.UTF8String);
 }
 
 // Save write failed (most likely the phone's storage is full): show a notice on the main thread without blocking the game. hle_fs.c calls this when a save transaction is refused or a mount has to fall back to read-only;
