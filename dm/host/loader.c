@@ -726,6 +726,25 @@ static unsigned relr_apply(module_t *m, uint64_t relr, uint64_t relrsz, uint64_t
     return n;
 }
 
+// Host/HLE/libc/stub relocation slots recorded at load time so cold-boot save-state loads can
+// restore exact live host pointers (even across ASLR slide changes or device reboots).
+typedef struct { uint64_t *slot; uint64_t val; } host_reloc_t;
+static host_reloc_t *g_host_relocs;
+static size_t g_nhost_reloc, g_cap_host_reloc;
+static void record_host_reloc(uint64_t *slot, uint64_t val) {
+    if (!val || module_of((const void *)val)) return;
+    if (g_nhost_reloc == g_cap_host_reloc) {
+        size_t nc = g_cap_host_reloc ? g_cap_host_reloc * 2 : 512;
+        g_host_relocs = realloc(g_host_relocs, nc * sizeof *g_host_relocs);
+        if (!g_host_relocs) die("host_reloc realloc");
+        g_cap_host_reloc = nc;
+    }
+    g_host_relocs[g_nhost_reloc++] = (host_reloc_t){ slot, val };
+}
+void loader_reapply_host_relocs(void) {
+    for (size_t i = 0; i < g_nhost_reloc; i++) *g_host_relocs[i].slot = g_host_relocs[i].val;
+}
+
 // The address a symbol relocation of module m binds to, as Horizon's rtld would with the modules loaded now (forced take-over, then the loaded modules in load order, then HLE / stub).
 // *other: the module's own definition was taken over by an earlier module's; *weak0: an undefined weak symbol nothing defines, bound to 0
 static uint64_t bind_sym(module_t *m, const Elf64_Sym *s, int *other, int *weak0) {
@@ -778,8 +797,8 @@ static void relocate(module_t *m) {
             uint64_t v = bind_sym(m, s, &other, &weak0);
             if (other && nint++ < 8) LOG("%s: %s bound to an earlier module's definition (%s)", m->name, m->strtab + s->st_name, module_of((void *)v) ? module_of((void *)v)->name : "?");
             if (weak0 && nweak0++ < 8) LOG("%s: undefined weak %s bound to 0", m->name, m->strtab + s->st_name);
-            if (type == R_AARCH64_JUMP_SLOT) { *where = v; cnt[2]++; }
-            else { *where = v + r->r_addend; cnt[1]++; }       // ABS64 / GLOB_DAT
+            if (type == R_AARCH64_JUMP_SLOT) { *where = v; record_host_reloc(where, v); cnt[2]++; }
+            else { uint64_t val = v + r->r_addend; *where = val; record_host_reloc(where, val); cnt[1]++; }       // ABS64 / GLOB_DAT
         }
     if (!m->nro || m->loads <= 1)
         LOG("%s: reloc relative=%d relr=%u abs/glob=%d jump=%d%s", m->name, cnt[0], nrelr, cnt[1], cnt[2], nint ? " (some bound to an earlier module's definition)" : "");
@@ -1066,6 +1085,14 @@ static const struct mach_header_64 *g_game_image = DM_HOST_IMAGE;
 void dm_set_game_image_header(const void *mh) { g_game_image = mh ? mh : DM_HOST_IMAGE; }
 const struct mach_header_64 *dm_game_image_header(void) { return g_game_image; }
 #define IMAGE_MH g_game_image
+// On iOS ARM64 with extended virtual addressing, the open jumbo VA range starts at
+// 0x7000000000 (where g_as lives: 0x7000000000..0x7180000000). Place modules at fixed
+// deterministic bases starting at 0x7200000000 (fallback 0x7300000000, then app-space
+// 0x150000000 / 0x160000000 below dyld shared cache) so module addresses match bit-for-bit
+// across cold-boot launches for cross-session save state resume.
+static uintptr_t g_mod_bases[] = { 0x7200000000ULL, 0x7300000000ULL, 0x7400000000ULL, 0x150000000ULL, 0x160000000ULL };
+static int g_mod_region_idx = -1;
+static uintptr_t g_mod_cursor = 0;
 // The NRO modules (loader.c "NRO modules") are packed instead of getting sections of their own: a Mach-O file has at most 255 sections, and Super Smash Bros. Ultimate's 98 NROs would
 // take 294. gen_embed.py puts their pieces one after another, each 16K aligned, in __TEXT,__dm_nro_x0 / __DM_NRO_W,__img / __TEXT,__dm_nro_x1, and __DATA,__dm_nro_tab lists them:
 // 32 bytes of name, then the offset and length of its x0, W and x1 pieces in their sections (u64 each). A module name never holds an underscore, so these names meet no module's
@@ -1107,9 +1134,34 @@ static void map_image(module_t *m, const char *dir) {
     m->size = front ? m->image_size : m->patch_off + z1;
     uint64_t pre = front ? (uint64_t)-m->patch_off : 0;
     if (front) m->patch_len = z1;
+    vm_size_t total = (vm_size_t)(pre + m->size);
+    vm_size_t step = (total + 0xFFFFFFULL) & ~0xFFFFFFULL;
     vm_address_t base = 0; uint8_t *slot = jit_slot(m, m->size, pre);
     if (slot) base = (vm_address_t)slot - pre;   // inside the jit layout's reservation
-    else if (vm_allocate(mach_task_self(), &base, pre + m->size, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) die("%s failed to reserve %#llx bytes of address space", m->name, (unsigned long long)(pre + m->size));
+    else {
+        kern_return_t kr = KERN_FAILURE;
+        if (g_mod_region_idx >= 0) {
+            base = (vm_address_t)g_mod_cursor;
+            kr = vm_allocate(mach_task_self(), &base, total, VM_FLAGS_FIXED);
+            if (kr == KERN_SUCCESS) g_mod_cursor += step;
+        }
+        if (kr != KERN_SUCCESS) {
+            for (int i = 0; i < (int)(sizeof(g_mod_bases) / sizeof(g_mod_bases[0])); i++) {
+                base = (vm_address_t)g_mod_bases[i];
+                kr = vm_allocate(mach_task_self(), &base, total, VM_FLAGS_FIXED);
+                if (kr == KERN_SUCCESS) {
+                    g_mod_region_idx = i;
+                    g_mod_cursor = (uintptr_t)base + step;
+                    break;
+                }
+            }
+        }
+        if (kr != KERN_SUCCESS) {
+            base = 0;
+            if (vm_allocate(mach_task_self(), &base, total, VM_FLAGS_ANYWHERE) != KERN_SUCCESS)
+                die("%s failed to reserve %#llx bytes of address space", m->name, (unsigned long long)total);
+        }
+    }
     base += pre;
     remap_at(m, base, x0, z0, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
     remap_at(m, base + z0, w, zw, TRUE, VM_PROT_READ | VM_PROT_WRITE);
@@ -1122,6 +1174,19 @@ static void map_image(module_t *m, const char *dir) {
 static void mod_span_init(int n) { (void)n; }
 uint8_t *dm_mod_rtld_slot(size_t *page_out) { (void)page_out; return NULL; }
 #else
+#include <mach/mach.h>
+static uintptr_t g_mac_mod_cursor = 0x7200000000ULL;
+static uint8_t *map_fixed_or_any(size_t total, int prot) {
+    size_t step = (total + 0xFFFFFFULL) & ~0xFFFFFFULL;
+    vm_address_t req = (vm_address_t)g_mac_mod_cursor;
+    if (vm_allocate(mach_task_self(), &req, total, VM_FLAGS_FIXED) == KERN_SUCCESS) {
+        if (prot == PROT_NONE) mprotect((void *)req, total, PROT_NONE);
+        g_mac_mod_cursor += step;
+        return (uint8_t *)req;
+    }
+    return (uint8_t *)mmap(NULL, total, prot, MAP_PRIVATE | MAP_ANON, -1, 0);
+}
+
 static uint8_t *g_mod_span;
 static size_t g_mod_span_page;
 
@@ -1160,7 +1225,7 @@ static void mod_span_init(int n) {
         count++;
     }
     if (count) {
-        uint8_t *base = mmap(NULL, total, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        uint8_t *base = map_fixed_or_any(total, PROT_NONE);
         if (base != MAP_FAILED) {
             g_mod_span = base; g_mod_span_page = pg;
             for (int i = 0; i < n; i++) if (lens[i]) { g_mod[i].span_slot = base + offs[i]; g_mod[i].span_len = lens[i]; }
@@ -1217,7 +1282,8 @@ static void map_image(module_t *m, const char *dir) {
         if (m->patch_len > pre) die("%s patch area of %#llx bytes does not fit in the %#llx before the base", path, (unsigned long long)m->patch_len, (unsigned long long)pre);
         uint8_t *slot = jit_slot(m, m->size, pre);
         if (!slot && m->span_slot && m->span_len >= pre + m->size) slot = m->span_slot + pre;
-        uint8_t *a = mmap(slot ? slot - pre : NULL, pre + m->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | (slot ? MAP_FIXED : 0), -1, 0);
+        uint8_t *a = slot ? mmap(slot - pre, pre + m->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0)
+                          : map_fixed_or_any(pre + m->size, PROT_READ | PROT_WRITE);
         if (a == MAP_FAILED) die("%s mmap %#llx", m->name, (unsigned long long)(pre + m->size));
         m->base = a + pre;
         memcpy(m->base, raw, fl); memcpy(a, raw + fl, sz - bl - fl); if (bl) memcpy(m->base + m->back_off, raw + sz - bl, bl);
@@ -1232,7 +1298,8 @@ static void map_image(module_t *m, const char *dir) {
     m->size = (sz + 0x3FFF) & ~0x3FFFull;
     uint8_t *slot = jit_slot(m, m->size, 0);
     if (!slot && m->span_slot && m->span_len >= m->size) slot = m->span_slot;
-    m->base = mmap(slot, m->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | (slot ? MAP_FIXED : 0), -1, 0);
+    m->base = slot ? mmap(slot, m->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0)
+                   : map_fixed_or_any(m->size, PROT_READ | PROT_WRITE);
     if (m->base == MAP_FAILED) die("%s mmap", m->name);
     memcpy(m->base, raw, sz); free(raw); install_key_page(m); undo_alias_cuts(m);
     uint64_t rx = (m->text_end + 0x3FFF) & ~0x3FFFull;

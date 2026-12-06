@@ -50,8 +50,43 @@ static uint64_t *g_alias_exposed;   // one bit per host page ever opened; protec
 static uint64_t *g_alias_rel, *g_alias_aged;   // guest files: host pages of the alias region given back and not punched yet, and those of them already given back at the last sweep (g_map_lock)
 static uint8_t *g_stack; static size_t g_stack_cap;
 static _Atomic uint64_t g_alias_hw;   // how far into the alias region the game has mapped (its end's offset)
-// The address lies in the guest address block (every guest thread stack is here: the game's own heap or the stack region); the big-stack entry (hle_bigstack.c) uses it to decide whether to switch stacks
-int dm_guest_as_contains(uintptr_t a) { uintptr_t b = (uintptr_t)g_as; return g_as && a >= b && a - b < g_reserve; }
+// Fixed-address 8 MiB main-thread stack (0x7240000000 on iOS) with a 16 KiB PROT_NONE guard page below it.
+// Keeping main thread off the host pthread stack guarantees its stack frames are captured/restored
+// bit-for-bit on same-session Load State AND sit at the exact same virtual address across cold boots.
+#define MAIN_STACK_SZ (8u << 20)
+#define MAIN_STACK_GUARD 16384u
+static uint8_t *g_main_stack;
+
+void *dm_svc_main_stack_top(void) {
+    if (!g_main_stack) {
+        static const uintptr_t hints[] = { 0x7240000000ULL, 0x7340000000ULL, 0x160000000ULL };
+        size_t total = MAIN_STACK_GUARD + MAIN_STACK_SZ;
+        uint8_t *got = MAP_FAILED;
+        for (size_t i = 0; i < sizeof(hints) / sizeof(hints[0]); i++) {
+            vm_address_t req = (vm_address_t)(hints[i] - MAIN_STACK_GUARD);
+            if (vm_allocate(mach_task_self(), &req, total, VM_FLAGS_FIXED) == KERN_SUCCESS) {
+                got = (uint8_t *)req;
+                break;
+            }
+        }
+        if (got == MAP_FAILED) got = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (got == MAP_FAILED) die("reserve guest main stack");
+        mprotect(got, MAIN_STACK_GUARD, PROT_NONE);
+        g_main_stack = got + MAIN_STACK_GUARD;
+        LOG("guest main stack %p +%#x", g_main_stack, MAIN_STACK_SZ);
+    }
+    return g_main_stack + MAIN_STACK_SZ - 64;
+}
+uintptr_t dm_svc_main_stack_base(void) { return (uintptr_t)g_main_stack; }
+
+// The address lies in the guest address block (every guest thread stack is here: the game's own heap, the stack region, or the fixed main-thread stack); the big-stack entry (hle_bigstack.c) uses it to decide whether to switch stacks
+int dm_guest_as_contains(uintptr_t a) {
+    uintptr_t b = (uintptr_t)g_as;
+    if (g_as && a >= b && a - b < g_reserve) return 1;
+    uintptr_t mb = (uintptr_t)g_main_stack;
+    if (g_main_stack && a >= mb && a - mb < MAIN_STACK_SZ) return 1;
+    return 0;
+}
 
 // A size switch: bytes (decimal or 0x hex), or whole K / M / G (DM_GUEST_FILE_CHUNK=1G); 0 when unset. At least min, in whole units of align
 static size_t env_size(const char *name, size_t min, size_t align) {
@@ -334,6 +369,23 @@ static int ios_stack_expand_allowed(const char *stack_env, size_t base_stack) {
     return !(stack_env && *stack_env) && base_stack < DM_SWITCH_STACK;
 }
 
+static uint8_t *alloc_guest_as_fixed(size_t len) {
+    // Try deterministic fixed virtual addresses (VM_FLAGS_FIXED without OVERWRITE: safe, never clobbers)
+    // so guest heap/alias/stack addresses stay identical across launches for cross-session save state resume.
+    // Keep 0x7000000000 only when the block fits below 0x7200000000 (where modules/main_stack/TLS/hostseg live).
+    static const uintptr_t hints_small[] = { 0x7000000000ULL, 0x6000000000ULL, 0x5000000000ULL, 0x4000000000ULL };
+    static const uintptr_t hints_large[] = { 0x6000000000ULL, 0x5000000000ULL, 0x4000000000ULL, 0x8000000000ULL };
+    const uintptr_t *hints = (len <= 0x200000000ULL) ? hints_small : hints_large;
+    for (size_t i = 0; i < 4; i++) {
+        vm_address_t req = (vm_address_t)hints[i];
+        if (vm_allocate(mach_task_self(), &req, len, VM_FLAGS_FIXED) == KERN_SUCCESS) {
+            mprotect((void *)req, len, PROT_NONE);
+            return (uint8_t *)req;
+        }
+    }
+    return mmap(NULL, len, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+}
+
 static uint8_t *reserve_guest_as(size_t stack_offset, size_t base_stack, size_t base_alias, size_t padding,
                                  int expand_stack, int expand_alias, size_t *stack_out, size_t *alias_out) {
     size_t want_stack = expand_stack && base_stack < DM_SWITCH_STACK ? DM_SWITCH_STACK : base_stack;
@@ -346,11 +398,14 @@ static uint8_t *reserve_guest_as(size_t stack_offset, size_t base_stack, size_t 
             if (IOS_PROBE_HEADROOM <= SIZE_MAX - need) {
                 void *probe = mmap(NULL, need + IOS_PROBE_HEADROOM, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
                 if (probe != MAP_FAILED) {
-                    if (munmap((uint8_t *)probe + need, IOS_PROBE_HEADROOM))
-                        die("trim iOS VA probe headroom (errno %d)", errno);
-                    *stack_out = want_stack;
-                    *alias_out = want_alias;
-                    return probe;
+                    if (munmap(probe, need + IOS_PROBE_HEADROOM))
+                        die("release iOS VA probe (errno %d)", errno);
+                    uint8_t *got = alloc_guest_as_fixed(need);
+                    if (got != MAP_FAILED) {
+                        *stack_out = want_stack;
+                        *alias_out = want_alias;
+                        return got;
+                    }
                 }
             }
         }
@@ -361,7 +416,7 @@ static uint8_t *reserve_guest_as(size_t stack_offset, size_t base_stack, size_t 
         die("guest address-space reservation is too large");
     *stack_out = base_stack;
     *alias_out = base_alias;
-    return mmap(NULL, stack_offset + base_stack + base_alias + padding, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    return alloc_guest_as_fixed(stack_offset + base_stack + base_alias + padding);
 }
 
 static void mem_init_once(void) {
@@ -475,6 +530,8 @@ static uint64_t used_beside_heap(void) { return (uint64_t)DM_GAME_MEM_USED + big
 
 // For memory accounting (memstat.m): the range of the whole guest address space block (base = NULL when not initialized)
 void svc_guest_range(uint8_t **base, size_t *size) { *base = g_as; *size = g_reserve; }
+uintptr_t dm_svc_as_base(void) { return (uintptr_t)g_as; }
+size_t dm_svc_as_size(void) { return g_reserve; }
 void svc_alias_range(uint8_t **base, size_t *size) { *base = g_alias; *size = g_alias_cap; }   // the alias region (GetInfo's), NULL before mem_init
 
 enum { I_CoreMask=0, I_PriorityMask=1, I_AliasAddr=2, I_AliasSize=3, I_HeapAddr=4, I_HeapSize=5,
@@ -1346,6 +1403,9 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
                 base = mb + lo; size = hi - lo;
             }
         }
+        else if (g_main_stack && addr >= (uint64_t)g_main_stack && addr < (uint64_t)g_main_stack + MAIN_STACK_SZ) {
+            base = (uint64_t)g_main_stack; size = MAIN_STACK_SZ; state = 0xB/*Stack*/; perm = 3;
+        }
         else if (addr >= MACH_VM_MAX_ADDRESS) {
             // Horizon describes addresses past the process limit with a reserved block whose end wraps to zero.
             base = MACH_VM_MAX_ADDRESS; size = 0 - base; state = 0x10; perm = 0;
@@ -1527,7 +1587,11 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         // 96 threads (pm_spec.cpp BaseApplicationThreads; a boost raises it to 256). Monster Train 2's Unity 2022.3 player creates a thread only when this is at least 1: the 0 it got here
         // left its main thread waiting at boot for a thread it never created (main+0x3e1ac4)
         case I_FreeThreadCount: { int thr_limit_used(void); int u = thr_limit_used(); v = u < 96 ? 96 - u : 0; break; }
-        case I_UserExcAddr: { static _Alignas(0x1000) uint8_t ctx[0x1000]; v = (uint64_t)ctx; break; }   // user exception context area: newer SDKs' SetDyingMessageRegion writes to +0x1c0 (0 would write through a null pointer)
+        case I_UserExcAddr: {
+            void *dm_tls_user_exc_addr(void);
+            v = (uint64_t)(uintptr_t)dm_tls_user_exc_addr();
+            break;
+        }   // user exception context area in fixed TLS arena so address is identical across cold boots
         // The kernel's page size (Switch 2 SDKs): nn::ro::ProtectRelro takes it as the alignment of the RELRO bounds (value − 1 as a mask, 0 aborts), the VammManager maps that much up front.
         // Horizon's pages are 4 KB, the alignment of every module's segments (Donkey Kong Bananza)
         case I_PageSize: v = 0x1000; break;
@@ -1605,6 +1669,19 @@ int dm_svc_ss_enum_spans(dm_ss_mem_span_t *out, int max_spans) {
         }
         if (in_run && n < max_spans) {
             out[n++] = (dm_ss_mem_span_t){ (uintptr_t)(g_alias + (run_start << 12)), (npg - run_start) << 12, 4 };
+        }
+    }
+    // 5. Fixed-address guest main-thread stack (0x7240000000 on iOS; mincore skips untouched pages)
+    if (g_main_stack && n < max_spans) {
+        out[n++] = (dm_ss_mem_span_t){ (uintptr_t)g_main_stack, MAIN_STACK_SZ, 6 };
+    }
+    // 6. Fixed-address guest TLS/TLR + UserExc arena (0x7250000000 on iOS; only up to high-water slot)
+    {
+        void dm_tls_arena_range(uintptr_t *base, size_t *committed_bytes);
+        uintptr_t tb = 0; size_t tsz = 0;
+        dm_tls_arena_range(&tb, &tsz);
+        if (tb && tsz && n < max_spans) {
+            out[n++] = (dm_ss_mem_span_t){ tb, tsz, 7 };
         }
     }
     pthread_mutex_unlock(&g_map_lock);

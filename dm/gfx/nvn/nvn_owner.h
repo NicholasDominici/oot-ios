@@ -178,3 +178,7 @@ void own_alias_put_locked(const alias_key *k, id o, uint64_t seen);   // o under
 int own_alias_del_locked(const alias_key *k);                          // 1 when k had an entry (retired), 0
 uint32_t own_alias_take_over_locked(const alias_key *k);               // the takeover alone. → how many went
 int own_check_locked(char *why, size_t n);   // the invariants: 1, or 0 with the first difference in why
+
+// Save-state helpers (nvn_owner.m -> nvn_mtl.m / nvn_savestate.m)
+void own_ss_enum_live_textures_ex(void (*cb)(id<MTLTexture> tex, const void *alias_key_bytes, size_t alias_key_len, uint64_t serial, void *ctx), void *ctx);
+void own_ss_clear_for_cold_boot(void);

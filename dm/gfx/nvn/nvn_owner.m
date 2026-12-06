@@ -933,3 +933,80 @@ void own_ss_enum_live_textures(void (*cb)(id<MTLTexture> tex, void *ctx), void *
     CFRelease(seen);
     pthread_mutex_unlock(&g_smu);
 }
+
+void own_ss_enum_live_textures_ex(void (*cb)(id<MTLTexture> tex, const void *alias_key_bytes, size_t alias_key_len, uint64_t serial, void *ctx), void *ctx) {
+    if (!cb) return;
+    pthread_mutex_lock(&g_smu);
+    CFMutableSetRef seen = CFSetCreateMutable(NULL, 0, NULL);
+    for (uint32_t i = 0; i < g_alias.cap; i++) {
+        void *v = g_alias.vals[i];
+        if (!v || CFSetContainsValue(seen, v)) continue;
+        id obj = (__bridge id)v;
+        if (![obj conformsToProtocol:@protocol(MTLTexture)]) continue;
+        CFSetAddValue(seen, v);
+        alias_key ak;
+        memcpy(&ak, g_alias.keys + (size_t)i * g_alias.klen, sizeof ak);
+        uint64_t ser = 0;
+        for (uint32_t j = 0; j < g_by_serial.cap; j++) {
+            if (g_by_serial.vals[j] == v) {
+                memcpy(&ser, g_by_serial.keys + (size_t)j * g_by_serial.klen, sizeof ser);
+                break;
+            }
+        }
+        cb((id<MTLTexture>)obj, &ak, sizeof ak, ser, ctx);
+    }
+    CFRelease(seen);
+    pthread_mutex_unlock(&g_smu);
+}
+
+void own_ss_clear_for_cold_boot(void) {
+    pthread_mutex_lock(&g_smu);
+    // 1. Delete all non-external live serials (preserving external swapchain textures k >= 1<<62)
+    if (g_by_serial.n) {
+        uint64_t *keys = malloc(g_by_serial.n * sizeof(uint64_t));
+        uint32_t nk = 0;
+        if (keys) {
+            for (uint32_t i = 0; i < g_by_serial.cap && nk < g_by_serial.n; i++) {
+                if (!g_by_serial.vals[i]) continue;
+                uint64_t k = 0;
+                memcpy(&k, g_by_serial.keys + (size_t)i * g_by_serial.klen, sizeof k);
+                if (k < (1ull << 62)) keys[nk++] = k;
+            }
+            for (uint32_t i = 0; i < nk; i++) live_del_locked(keys[i]);
+            free(keys);
+        }
+    }
+    // 2. Delete all ghost entries
+    while (g_ghost_lru) ghost_del_locked(g_ghost_lru->serial);
+    // 3. Delete all sharing-table entries (keeps g_alias_cells, g_alias_seen, g_alias_set consistent)
+    if (g_alias.n) {
+        alias_key *akeys = malloc(g_alias.n * sizeof(alias_key));
+        uint32_t nak = 0;
+        if (akeys) {
+            for (uint32_t i = 0; i < g_alias.cap && nak < g_alias.n; i++) {
+                if (!g_alias.vals[i]) continue;
+                memcpy(&akeys[nak++], g_alias.keys + (size_t)i * g_alias.klen, sizeof(alias_key));
+            }
+            for (uint32_t i = 0; i < nak; i++) alias_del(&akeys[i]);
+            free(akeys);
+        }
+    }
+    // 4. Clear g_tex_live and pool-texture index
+    if (g_tex_live.n) {
+        uint64_t *tkeys = malloc(g_tex_live.n * sizeof(uint64_t));
+        uint32_t ntk = 0;
+        if (tkeys) {
+            for (uint32_t i = 0; i < g_tex_live.cap && ntk < g_tex_live.n; i++) {
+                if (!g_tex_live.vals[i]) continue;
+                memcpy(&tkeys[ntk++], g_tex_live.keys + (size_t)i * g_tex_live.klen, sizeof(uint64_t));
+            }
+            for (uint32_t i = 0; i < ntk; i++) {
+                nvn_hm_del(&g_tex_live, &tkeys[i]);
+                pool_tex_del(tkeys[i]);
+            }
+            free(tkeys);
+        }
+    }
+    own_epoch();
+    pthread_mutex_unlock(&g_smu);
+}

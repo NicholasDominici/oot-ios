@@ -43,6 +43,26 @@ uintptr_t dm_bigstack_top(uintptr_t sp) {
     return (uintptr_t)top;
 }
 
+// Save-state helpers: inspect or ensure the current thread's 512 KiB host bigstack.
+#define DM_HAVE_BIGSTACK 1
+uintptr_t dm_bigstack_current_top(void) {
+    pthread_once(&g_bs_once, bs_init);
+    return (uintptr_t)pthread_getspecific(g_bs_key);
+}
+
+uintptr_t dm_bigstack_ensure(void) {
+    pthread_once(&g_bs_once, bs_init);
+    uint8_t *top = pthread_getspecific(g_bs_key);
+    if (!top) {
+        uint8_t *m = mmap(NULL, BS_SIZE + BS_GUARD, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (m == MAP_FAILED) return 0;
+        mprotect(m, BS_GUARD, PROT_NONE);
+        top = m + BS_GUARD + BS_SIZE;
+        pthread_setspecific(g_bs_key, top);
+    }
+    return (uintptr_t)top;
+}
+
 // x16 = implementation. dm_bigstack_enter carries over no stack arguments (the NVN, Vulkan and GL layers' entries, log lines, take-overs with 8 parameters or fewer);
 // dm_bigstack_enter_n takes their size in x17 (16-64 bytes, a multiple of 16; the take-over's stub sets it). Frame (on the original stack, 0xb0 bytes): +0x00 x0-x8, x16,
 // +0x50 d0-d7, +0x90 x17 / x19, +0xa0 x29 / x30. After the switch the original sp and the game's return address are stored at the new stack top, the stack arguments copied below

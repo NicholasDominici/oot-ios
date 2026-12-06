@@ -182,12 +182,22 @@ static int opus_mgr_dec_reset(void *gd);
 static hw_opus_single *hw_opus_single_of(const void *hw) {
     hw_opus_single *d = opus_mgr_dec_single(hw);
     if (!d) d = objmap_get(hw);
+    if (!d) {
+        LOG("savestate codec: lazily allocating host libopus single decoder for %p after cold-boot restore", hw);
+        d = hw_opus_single_create(48000, 2);
+        if (d) objmap_put(hw, d);
+    }
     if (!d || d->magic != HW_OPUS_MAGIC_SINGLE) die("Opus decoder %p was not initialized by the host", hw);
     return d;
 }
 
 static hw_opus_ms *hw_opus_ms_of(const void *hw) {
     hw_opus_ms *d = objmap_get(hw);
+    if (!d) {
+        static const uint8_t def_map[2] = {0, 1};
+        LOG("savestate codec: lazily allocating host libopus multi-stream decoder for %p after cold-boot restore", hw);
+        if (hw_opus_ms_create(48000, 2, 1, 1, def_map, &d) == OPUS_RES_OK && d) objmap_put(hw, d);
+    }
     if (!d || d->magic != HW_OPUS_MAGIC_MS) die("Opus multi-stream decoder %p was not initialized by the host", hw);
     return d;
 }

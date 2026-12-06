@@ -133,13 +133,20 @@ static void fslog_init(void) {   // under the lock: another thread's first open 
     pthread_mutex_unlock(&g_fslog_lock);
 }
 static void fslog_open(uint64_t h, const char *path) {   // h: the host handle (FH_IN form), a descriptor or an image entry
-    fslog_init(); if (!g_fslog) return;
+    fslog_init();
+    if (!IMG_H(h) && h < 4096) {
+        pthread_mutex_lock(&g_fslog_lock);
+        if (!g_fdpath[h] || strcmp(g_fdpath[h], path)) { free(g_fdpath[h]); g_fdpath[h] = strdup(path); }
+        pthread_mutex_unlock(&g_fslog_lock);
+        return;
+    }
+    if (!g_fslog) return;
     pthread_mutex_lock(&g_fslog_lock);
     char **slot = NULL;
     if (IMG_H(h)) { int mi = IMG_M(h);
         if (!g_imgpath[mi]) g_imgpath[mi] = calloc(g_mnt[mi].img->n, sizeof *g_imgpath[mi]);
         if (g_imgpath[mi]) slot = &g_imgpath[mi][IMG_K(h)];
-    } else if (h < 4096) slot = &g_fdpath[h];
+    }
     if (slot && (!*slot || strcmp(*slot, path))) { free(*slot); *slot = strdup(path); }
     pthread_mutex_unlock(&g_fslog_lock);
 }
@@ -2206,8 +2213,10 @@ HLE_FORCE("_ZN2nn2fs9CloseFileENS0_10FileHandleE", "fsp-srv → close(2)", void,
     h = FH_IN(h);
     if (!h || IMG_H(h)) return;   // the null handle after a failed open (see ReadFile): do not touch fd 0; an image entry holds no descriptor
     if (VF_H(h)) { vf_handle_close(h); return; }
-    g_fmode[(int)h & 0xffff] = 0; atomic_store(&g_ftxn[(int)h & 0xffff], 0); atomic_store(&g_fgen[(int)h & 0xffff], 0);
-    close((int)h); }
+    int fd = (int)h;
+    g_fmode[fd & 0xffff] = 0; atomic_store(&g_ftxn[fd & 0xffff], 0); atomic_store(&g_fgen[fd & 0xffff], 0);
+    if (fd >= 0 && fd < 4096) { pthread_mutex_lock(&g_fslog_lock); free(g_fdpath[fd]); g_fdpath[fd] = NULL; pthread_mutex_unlock(&g_fslog_lock); }
+    close(fd); }
 HLE_FORCE("_ZN2nn2fs15GetFileOpenModeENS0_10FileHandleE", "fsp-srv; the open mode is recorded by the host", int, h_fs_GetFileOpenMode, uint64_t h) {
     SDK_HANDLE(h, "_ZN2nn2fs15GetFileOpenModeENS0_10FileHandleE", int (*)(uint64_t), 0, h);
     h = FH_IN(h);
@@ -2715,4 +2724,155 @@ int dm_fs_ss_restore(const char *slot_dir) {
     }
     closedir(sd);
     return ok;
+}
+
+// ---------- Save state mount table + open FileHandle (fd) serialization for cross-session resume ----------
+typedef struct {
+    char name[32];
+    char dir[1024];
+    char commit[1024];
+    int32_t ro;
+    int32_t is_txn;
+} ss_fs_mnt_rec_t;
+
+typedef struct {
+    int32_t fd;
+    uint8_t mode;
+    uint8_t is_save;
+    uint16_t _pad;
+    char guest_path[1024];
+} ss_fs_fd_rec_t;
+
+int dm_fs_ss_save_state(uint8_t **buf_out, size_t *len_out) {
+    if (buf_out) *buf_out = NULL;
+    if (len_out) *len_out = 0;
+    pthread_mutex_lock(&g_lock);
+    uint32_t nm = 0;
+    for (int i = 0; i < g_nmnt; i++) if (!g_mnt[i].released) nm++;
+    ss_fs_mnt_rec_t *mrecs = nm ? calloc(nm, sizeof *mrecs) : NULL;
+    uint32_t mi = 0;
+    for (int i = 0; i < g_nmnt && mi < nm; i++) {
+        if (g_mnt[i].released) continue;
+        strlcpy(mrecs[mi].name, g_mnt[i].name, sizeof mrecs[mi].name);
+        strlcpy(mrecs[mi].dir, g_mnt[i].commit[0] ? g_mnt[i].commit : g_mnt[i].dir, sizeof mrecs[mi].dir);
+        strlcpy(mrecs[mi].commit, g_mnt[i].commit, sizeof mrecs[mi].commit);
+        mrecs[mi].ro = g_mnt[i].ro;
+        mrecs[mi].is_txn = g_mnt[i].commit[0] != 0;
+        mi++;
+    }
+    pthread_mutex_unlock(&g_lock);
+
+    pthread_mutex_lock(&g_fslog_lock);
+    uint32_t nf = 0;
+    for (int fd = 3; fd < 4096; fd++) if (g_fmode[fd] && g_fdpath[fd]) nf++;
+    ss_fs_fd_rec_t *frecs = nf ? calloc(nf, sizeof *frecs) : NULL;
+    uint32_t fi = 0;
+    for (int fd = 3; fd < 4096 && fi < nf; fd++) {
+        if (!g_fmode[fd] || !g_fdpath[fd]) continue;
+        frecs[fi].fd = fd;
+        frecs[fi].mode = g_fmode[fd];
+        frecs[fi].is_save = atomic_load(&g_ftxn[fd]) != 0;
+        strlcpy(frecs[fi].guest_path, g_fdpath[fd], sizeof frecs[fi].guest_path);
+        fi++;
+    }
+    pthread_mutex_unlock(&g_fslog_lock);
+
+    size_t tot = 8 + (size_t)mi * sizeof(ss_fs_mnt_rec_t) + (size_t)fi * sizeof(ss_fs_fd_rec_t);
+    uint8_t *buf = malloc(tot);
+    if (!buf) { free(mrecs); free(frecs); return 0; }
+    memcpy(buf, &mi, 4);
+    memcpy(buf + 4, &fi, 4);
+    size_t off = 8;
+    if (mi) { memcpy(buf + off, mrecs, (size_t)mi * sizeof(ss_fs_mnt_rec_t)); off += (size_t)mi * sizeof(ss_fs_mnt_rec_t); }
+    if (fi) { memcpy(buf + off, frecs, (size_t)fi * sizeof(ss_fs_fd_rec_t)); off += (size_t)fi * sizeof(ss_fs_fd_rec_t); }
+    free(mrecs); free(frecs);
+    *buf_out = buf; *len_out = off;
+    return 1;
+}
+
+int dm_fs_ss_restore_mounts(const uint8_t *buf, size_t len) {
+    if (!buf || len < 8) return 1;
+    uint32_t nm = 0, nf = 0;
+    memcpy(&nm, buf, 4); memcpy(&nf, buf + 4, 4);
+    size_t need = 8 + (size_t)nm * sizeof(ss_fs_mnt_rec_t) + (size_t)nf * sizeof(ss_fs_fd_rec_t);
+    if (need > len) return 0;
+    const ss_fs_mnt_rec_t *mrecs = (const ss_fs_mnt_rec_t *)(buf + 8);
+    // Ensure all saved mounts exist (handles cold-boot load from early splash before MountSaveData)
+    for (uint32_t i = 0; i < nm; i++) {
+        int have = 0;
+        pthread_mutex_lock(&g_lock);
+        for (int j = 0; j < g_nmnt; j++) if (mnt_named(&g_mnt[j], mrecs[i].name)) { have = 1; break; }
+        pthread_mutex_unlock(&g_lock);
+        if (have) continue;
+        char dir[1024];
+        if (mrecs[i].is_txn) {
+            const char *env = getenv("DM_SAVE");
+            if (!env || !*env) env = getenv("DM_SAVE_DIR");
+            strlcpy(dir, (env && *env) ? env : mrecs[i].dir, sizeof dir);
+            mount_ex(mrecs[i].name, dir, mrecs[i].ro, 1);
+        } else if (!strcmp(mrecs[i].name, "rom")) {
+            char tmp[1024];
+            mount_ex("rom", envdir("DM_ROMFS", "romfs", tmp, sizeof tmp), 1, 0);
+        } else {
+            mount_ex(mrecs[i].name, mrecs[i].dir, mrecs[i].ro, 0);
+        }
+    }
+    return 1;
+}
+
+int dm_fs_ss_restore_fds(const uint8_t *buf, size_t len) {
+    if (!buf || len < 8) return 1;
+    uint32_t nm = 0, nf = 0;
+    memcpy(&nm, buf, 4); memcpy(&nf, buf + 4, 4);
+    size_t need = 8 + (size_t)nm * sizeof(ss_fs_mnt_rec_t) + (size_t)nf * sizeof(ss_fs_fd_rec_t);
+    if (need > len) return 0;
+    const ss_fs_fd_rec_t *frecs = (const ss_fs_fd_rec_t *)(buf + 8 + (size_t)nm * sizeof(ss_fs_mnt_rec_t));
+    // Re-open any open guest file descriptors at their exact saved fd numbers
+    int reopened = 0;
+    for (uint32_t i = 0; i < nf; i++) {
+        int want_fd = frecs[i].fd;
+        if (want_fd < 3 || want_fd >= 4096) continue;
+        int same = 0;
+        pthread_mutex_lock(&g_fslog_lock);
+        if (g_fmode[want_fd] == frecs[i].mode && g_fdpath[want_fd] && !strcmp(g_fdpath[want_fd], frecs[i].guest_path)) same = 1;
+        pthread_mutex_unlock(&g_fslog_lock);
+        if (same) continue;
+
+        char hp[1024];
+        int okp = 0;
+        { PATH_LOCK(); okp = host_path_ex(frecs[i].guest_path, hp, sizeof hp, NULL, 0); }
+        if (!okp) { LOG("savestate fs: could not resolve %s for fd %d", frecs[i].guest_path, want_fd); continue; }
+        int oflags = (frecs[i].mode & (MODE_WRITE | MODE_APPEND)) ? ((frecs[i].mode & MODE_READ) ? O_RDWR : O_WRONLY) : O_RDONLY;
+        int nfd = open(hp, oflags);
+        if (nfd < 0) { LOG("savestate fs: open %s failed (%s) for fd %d", hp, strerror(errno), want_fd); continue; }
+        if (nfd != want_fd) {
+            if (dup2(nfd, want_fd) < 0) { close(nfd); continue; }
+            close(nfd);
+        }
+        g_fmode[want_fd] = frecs[i].mode;
+        {
+            const char *c = strchr(frecs[i].guest_path, ':');
+            size_t ln = c ? (size_t)(c - frecs[i].guest_path) : 0;
+            uint16_t token = 0; uint64_t gen = 0;
+            pthread_mutex_lock(&g_lock);
+            for (int j = 0; c && j < g_nmnt; j++) {
+                if (mnt_is(&g_mnt[j], frecs[i].guest_path, ln) && g_mnt[j].txn_root >= 0) {
+                    int txn = g_mnt[j].txn_root;
+                    token = (uint16_t)(txn + 1);
+                    gen = atomic_load(&g_mnt[txn].work_gen);
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&g_lock);
+            atomic_store(&g_fgen[want_fd], gen);
+            atomic_store(&g_ftxn[want_fd], token);
+        }
+        pthread_mutex_lock(&g_fslog_lock);
+        free(g_fdpath[want_fd]);
+        g_fdpath[want_fd] = strdup(frecs[i].guest_path);
+        pthread_mutex_unlock(&g_fslog_lock);
+        reopened++;
+    }
+    if (reopened) LOG("savestate fs: restored %d open file descriptor(s)", reopened);
+    return 1;
 }

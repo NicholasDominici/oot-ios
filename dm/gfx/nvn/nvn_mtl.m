@@ -4520,6 +4520,7 @@ static int mtl_wait_at(uint64_t fence, uint64_t timeout_ns, int site) {
     uint64_t ns = (uint64_t)dl.tv_nsec + (timeout_ns > 3600000000000ull ? 3600000000000ull : timeout_ns);
     dl.tv_sec += ns / 1000000000ull; dl.tv_nsec = ns % 1000000000ull;
     pthread_mutex_lock(&g_mu);
+    if (fence > g_fence) { pthread_mutex_unlock(&g_mu); return 1; }
     int r = 0;
     // An unbounded wait still waiting after 10 s is a hang: said once, with what it waits for (PRAGMATA's queue worker stopped here at its first 3D scene, no GPU error)
     struct timespec said; clock_gettime(CLOCK_REALTIME, &said); said.tv_sec += 10; int told = timeout_ns != UINT64_MAX;
@@ -31241,6 +31242,7 @@ static int present_wait_timeout(uint64_t tk, uint64_t timeout_ns, int taken) {
     uint64_t start = timeout_ns == UINT64_MAX ? 0 : now_ns();
     uint64_t dl = timeout_ns == UINT64_MAX || timeout_ns > UINT64_MAX - start ? UINT64_MAX : start + timeout_ns;
     pthread_mutex_lock(&g_pq_mu);
+    if (tk > g_pq_in) { pthread_mutex_unlock(&g_pq_mu); return 1; }
     while (g_pq_done < tk && !atomic_load(&g_present_discard)) {
         if (taken && g_pq_read >= tk) break;
         uint64_t left = UINT64_MAX;
@@ -31684,6 +31686,199 @@ void mem_census(const char *why) { @autoreleasepool {
 #include "nvn_ndve.inc"      // DM_NDVE_ENGINE (nn::ndve's movie network)
 
 // Save-state helpers exposed to nvn_savestate.m
+id<MTLTexture> mtl_ss_ensure_vram_tex(const void *ak_bytes, size_t ak_len, uint64_t serial) {
+    if (!ak_bytes || ak_len != sizeof(alias_key)) return nil;
+    alias_key ak;
+    memcpy(&ak, ak_bytes, sizeof ak);
+    id<MTLTexture> mt = own_alias_peek(&ak);
+    if (mt) {
+        if (serial) own_alias_take(serial, &ak);
+        return mt;
+    }
+    tex_t tmp;
+    memset(&tmp, 0, sizeof tmp);
+    tmp.magic = MAGIC('T', 'E', 'X', 0);
+    tmp.d = ak.d;
+    tmp.pool = (pool_t *)(uintptr_t)ak.pool;
+    tmp.off = ak.off;
+    if (tmp.pool && tmp.pool->magic == MAGIC('P', 'O', 'O', 'L') && tmp.pool->mem) {
+        tmp.mem = tmp.pool->mem + tmp.off;
+    }
+    tmp.serial = serial ? serial : nvn_new_serial();
+    mtl_tex_init(&tmp);
+    return tex_mtl(&tmp);
+}
+
+typedef struct {
+    int32_t origin_ll;
+    int32_t tpool_n;
+    int32_t spool_n;
+    uint32_t npool;
+    uint32_t ntreg;
+    uint32_t nsreg;
+} ss_mtl_reg_hdr_t;
+
+typedef struct {
+    uint64_t key;
+    uint64_t size;
+    uint32_t flags;
+    uint32_t _pad;
+} ss_mtl_pool_rec_t;
+
+typedef struct {
+    int32_t id;
+    int32_t has_v;
+    tex_t t;
+    view_t v;
+} ss_mtl_treg_rec_t;
+
+typedef struct {
+    int32_t id;
+    int32_t _pad;
+    samp_par p;
+} ss_mtl_sreg_rec_t;
+
+int mtl_ss_save_registries(uint8_t **buf_out, size_t *len_out) {
+    if (buf_out) *buf_out = NULL;
+    if (len_out) *len_out = 0;
+
+    pthread_mutex_lock(&g_mu);
+    uint32_t np = 0;
+    ss_mtl_pool_rec_t *precs = g_npool ? calloc((size_t)g_npool, sizeof *precs) : NULL;
+    for (int i = 0; i < g_npool && precs; i++) {
+        uint64_t k = (uint64_t)(uintptr_t)g_pools[i].key;
+        uint64_t sz = (uint64_t)(g_pools[i].hi - g_pools[i].lo);
+        int dup = 0;
+        for (uint32_t j = 0; j < np; j++) if (precs[j].key == k) { dup = 1; break; }
+        if (dup) continue;
+        precs[np].key = k;
+        precs[np].size = sz;
+        precs[np].flags = g_pools[i].flags;
+        np++;
+    }
+    pthread_mutex_unlock(&g_mu);
+
+    os_unfair_lock_lock(&g_rmu);
+    uint32_t nt = 0;
+    for (int i = 0; i < g_ntreg; i++) if (g_treg[i].ok) nt++;
+    ss_mtl_treg_rec_t *trecs = nt ? calloc(nt, sizeof *trecs) : NULL;
+    uint32_t ti = 0;
+    for (int i = 0; i < g_ntreg && ti < nt; i++) {
+        if (!g_treg[i].ok) continue;
+        trecs[ti].id = i;
+        trecs[ti].has_v = g_treg[i].has_v;
+        trecs[ti].t = g_treg[i].t;
+        if (g_treg[i].has_v) trecs[ti].v = g_treg[i].v;
+        ti++;
+    }
+    uint32_t ns = 0;
+    for (int i = 0; i < g_nsreg; i++) if (g_sreg_ok[i]) ns++;
+    ss_mtl_sreg_rec_t *srecs = ns ? calloc(ns, sizeof *srecs) : NULL;
+    uint32_t si = 0;
+    for (int i = 0; i < g_nsreg && si < ns; i++) {
+        if (!g_sreg_ok[i]) continue;
+        srecs[si].id = i;
+        srecs[si].p = g_sreg[i];
+        si++;
+    }
+    os_unfair_lock_unlock(&g_rmu);
+
+    ss_mtl_reg_hdr_t hdr = {
+        .origin_ll = atomic_load(&g_origin_ll),
+        .tpool_n = atomic_load(&g_tpool_n),
+        .spool_n = atomic_load(&g_spool_n),
+        .npool = np,
+        .ntreg = ti,
+        .nsreg = si,
+    };
+    size_t sz = sizeof(hdr) + (size_t)np * sizeof(ss_mtl_pool_rec_t) +
+                (size_t)ti * sizeof(ss_mtl_treg_rec_t) + (size_t)si * sizeof(ss_mtl_sreg_rec_t);
+    uint8_t *buf = malloc(sz);
+    if (!buf) { free(precs); free(trecs); free(srecs); return 0; }
+    size_t off = 0;
+    memcpy(buf + off, &hdr, sizeof hdr); off += sizeof hdr;
+    if (np) { memcpy(buf + off, precs, (size_t)np * sizeof(ss_mtl_pool_rec_t)); off += (size_t)np * sizeof(ss_mtl_pool_rec_t); }
+    if (ti) { memcpy(buf + off, trecs, (size_t)ti * sizeof(ss_mtl_treg_rec_t)); off += (size_t)ti * sizeof(ss_mtl_treg_rec_t); }
+    if (si) { memcpy(buf + off, srecs, (size_t)si * sizeof(ss_mtl_sreg_rec_t)); off += (size_t)si * sizeof(ss_mtl_sreg_rec_t); }
+    free(precs); free(trecs); free(srecs);
+    *buf_out = buf; *len_out = off;
+    return 1;
+}
+
+int mtl_ss_restore_registries(const uint8_t *buf, size_t len, int is_cold_boot) {
+    if (!buf || len < sizeof(ss_mtl_reg_hdr_t)) return 1;
+    ss_mtl_reg_hdr_t hdr;
+    memcpy(&hdr, buf, sizeof hdr);
+    size_t need = sizeof(hdr) + (size_t)hdr.npool * sizeof(ss_mtl_pool_rec_t) +
+                  (size_t)hdr.ntreg * sizeof(ss_mtl_treg_rec_t) + (size_t)hdr.nsreg * sizeof(ss_mtl_sreg_rec_t);
+    if (need > len) return 0;
+
+    const uint8_t *p = buf + sizeof hdr;
+    const ss_mtl_pool_rec_t *precs = (const ss_mtl_pool_rec_t *)p; p += (size_t)hdr.npool * sizeof(ss_mtl_pool_rec_t);
+    const ss_mtl_treg_rec_t *trecs = (const ss_mtl_treg_rec_t *)p; p += (size_t)hdr.ntreg * sizeof(ss_mtl_treg_rec_t);
+    const ss_mtl_sreg_rec_t *srecs = (const ss_mtl_sreg_rec_t *)p;
+
+    atomic_store(&g_origin_ll, hdr.origin_ll);
+    atomic_store(&g_tpool_n, hdr.tpool_n);
+    atomic_store(&g_spool_n, hdr.spool_n);
+
+    // 1. Reconcile memory pools (g_pools + nvn_dirty tracked ranges)
+    for (;;) {
+        const void *drop_key = NULL;
+        pthread_mutex_lock(&g_mu);
+        for (int i = 0; i < g_npool; i++) {
+            uint64_t ck = (uint64_t)(uintptr_t)g_pools[i].key;
+            uint64_t cs = (uint64_t)(g_pools[i].hi - g_pools[i].lo);
+            int found = 0;
+            for (uint32_t j = 0; j < hdr.npool; j++) {
+                if (precs[j].key == ck && precs[j].size == cs) { found = 1; break; }
+            }
+            if (!found) { drop_key = g_pools[i].key; break; }
+        }
+        pthread_mutex_unlock(&g_mu);
+        if (!drop_key) break;
+        nvn_dirty_remove_range(drop_key);
+        mtl_pool_del(drop_key);
+    }
+    for (uint32_t j = 0; j < hdr.npool; j++) {
+        if (!precs[j].key || !precs[j].size) continue;
+        int found = 0;
+        pthread_mutex_lock(&g_mu);
+        for (int i = 0; i < g_npool; i++) {
+            if ((uint64_t)(uintptr_t)g_pools[i].key == precs[j].key &&
+                (uint64_t)(g_pools[i].hi - g_pools[i].lo) == precs[j].size) { found = 1; break; }
+        }
+        pthread_mutex_unlock(&g_mu);
+        if (!found) {
+            mtl_pool_add_flags((const void *)(uintptr_t)precs[j].key, precs[j].size, precs[j].flags);
+            nvn_dirty_add_range((const void *)(uintptr_t)precs[j].key, precs[j].size);
+        }
+    }
+
+    // 2. On cold boot, clear stale title-screen texture/alias caches while preserving external
+    //    swapchain textures (serial >= 1<<62) so saved textures/serials re-populate cleanly.
+    if (is_cold_boot) {
+        own_ss_clear_for_cold_boot();
+    }
+
+    // 3. Clear & replay texture and sampler descriptor registrations
+    os_unfair_lock_lock(&g_rmu);
+    int nt_cur = g_ntreg, ns_cur = g_nsreg;
+    os_unfair_lock_unlock(&g_rmu);
+    for (int i = 0; i < nt_cur; i++) mtl_reg_tex(i, NULL, NULL);
+    for (int i = 0; i < ns_cur; i++) mtl_reg_samp(i, NULL);
+
+    for (uint32_t i = 0; i < hdr.ntreg; i++) {
+        mtl_tex_init(&trecs[i].t);
+        mtl_reg_tex(trecs[i].id, &trecs[i].t, trecs[i].has_v ? &trecs[i].v : NULL);
+    }
+    for (uint32_t i = 0; i < hdr.nsreg; i++) {
+        mtl_reg_samp(srecs[i].id, &srecs[i].p);
+    }
+    MLOG("savestate mtl: restored %u pools, %u textures, %u samplers (cold_boot=%d)", hdr.npool, hdr.ntreg, hdr.nsreg, is_cold_boot);
+    return 1;
+}
+
 void mtl_ss_device_and_queue(id<MTLDevice> *dev_out, id<MTLCommandQueue> *q_out) {
     if (!g_dev) mtl_init();
     if (dev_out) *dev_out = g_dev;

@@ -260,6 +260,57 @@ static void render_main(void *arg) {
     dm_pcmout_close(out);   // the output would otherwise keep its sound card callback or silent sink running and hold one of the AudioOut slots after the renderer closes
 }
 
+void dm_audren_ss_pause(int on) {
+    dm_audren_pause(on);
+}
+
+void dm_audren_ss_save(uint64_t *h0, uint64_t *h1, int *open_out) {
+    pthread_mutex_lock(&g_ar_mu);
+    ar_t *a = NULL;
+    for (int i = 0; i < AR_MAX; i++) {
+        if (g_ar[i].handle[0] && atomic_load(&g_ar[i].open) && !g_ar[i].manual) { a = &g_ar[i]; break; }
+    }
+    if (h0) *h0 = a ? (uint64_t)(uintptr_t)a->handle[0] : 0;
+    if (h1) *h1 = a ? (uint64_t)(uintptr_t)a->handle[1] : 0;
+    if (open_out) *open_out = a ? 1 : 0;
+    pthread_mutex_unlock(&g_ar_mu);
+}
+
+void dm_audren_ss_restore(uint64_t h0, uint64_t h1, int was_open) {
+    if (!was_open || !h0) return;
+    pthread_mutex_lock(&g_ar_mu);
+    ar_t *a = NULL;
+    for (int i = 0; i < AR_MAX; i++) {
+        if (g_ar[i].handle[0] == (void *)(uintptr_t)h0) { a = &g_ar[i]; break; }
+    }
+    if (!a) {
+        for (int i = 0; i < AR_MAX; i++) {
+            if (!g_ar[i].handle[0]) { a = &g_ar[i]; break; }
+        }
+        if (a) {
+            memset(a, 0, sizeof *a);
+            pthread_mutex_init(&a->mu, NULL);
+            pthread_cond_init(&a->cv, NULL);
+            a->handle[0] = (void *)(uintptr_t)h0;
+            a->handle[1] = (void *)(uintptr_t)h1;
+            atomic_store(&a->open, 1);
+            pthread_mutex_unlock(&g_ar_mu);
+            a->render_tt = dm_guest_thread_spawn(render_main, a, 9, 0x10000);
+            return;
+        }
+    } else {
+        a->handle[0] = (void *)(uintptr_t)h0;
+        a->handle[1] = (void *)(uintptr_t)h1;
+        if (!atomic_load(&a->open)) {
+            atomic_store(&a->open, 1);
+            pthread_mutex_unlock(&g_ar_mu);
+            a->render_tt = dm_guest_thread_spawn(render_main, a, 9, 0x10000);
+            return;
+        }
+    }
+    pthread_mutex_unlock(&g_ar_mu);
+}
+
 // Both OpenAudioRenderer forms: CPU rendering + manual execution, then the host's render thread. With the event the game waits on it, which each render signals; without it the
 // game paces its updates itself (Balatro: LÖVE's OpenAL Soft) and still needs the renderer to run every 5 ms: the form without an event used to start no render thread, so only the
 // game's updates rendered (catch-up frames, which nothing played) and the game was silent.
