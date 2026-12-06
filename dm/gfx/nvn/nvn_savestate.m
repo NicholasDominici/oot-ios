@@ -145,7 +145,8 @@ typedef struct {
 static void collect_gpu_tex_cb(id<MTLTexture> tex, const void *ak_bytes, size_t ak_len, uint64_t serial, void *ctx_) {
     enum_ctx_t *c = (enum_ctx_t *)ctx_;
     if (!tex || tex.parentTexture || tex.buffer) return;   // skip views & buffer-backed (already covered by guest RAM)
-    if (tex.storageMode == MTLStorageModeMemoryless) return;
+    if (tex.storageMode == MTLStorageModeMemoryless || tex.isSparse) return;
+    if (!(tex.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite))) return;
     if (tex.sampleCount > 1) return;                       // MSAA render targets are transient
     if (pf_bpp(tex.pixelFormat) == 0) return;
     if (tex.width == 0 || tex.height == 0) return;

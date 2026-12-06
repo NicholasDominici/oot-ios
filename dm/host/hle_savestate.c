@@ -64,6 +64,7 @@ __attribute__((weak)) uint64_t dm_vi_ss_get_vsync(void) { return 0; }
 __attribute__((weak)) void dm_vi_ss_set_vsync(uint64_t ev) { (void)ev; }
 __attribute__((weak)) uintptr_t dm_svc_main_stack_base(void) { return 0; }
 __attribute__((weak)) uintptr_t dm_tls_arena_base(void) { return 0; }
+__attribute__((weak)) int dm_guest_in_files(void) { return 0; }
 extern void dm_tls_ss_adopt_current(uintptr_t tls_addr, uintptr_t tlr_addr);
 __attribute__((weak)) void loader_reapply_host_relocs(void) {}
 
@@ -127,6 +128,9 @@ typedef struct {
     int n_chunks;
     int cap_chunks;
     ss_chunk_t *chunks;
+    char chunks_file[1280];
+    uint64_t chunks_file_off;
+    int chunks_file_is_tmp;
     uint64_t total_raw;
     uint64_t total_comp;
 } ss_mem_snap_t;
@@ -142,6 +146,7 @@ typedef struct {
     int live_in_ram;
     int has_disk_state;
     int loaded_from_disk;
+    uint64_t saved_session_id;
     dm_ss_slot_info_t info;
     uint8_t exe_uuid[16];
     uint64_t saved_as_base;
@@ -207,11 +212,33 @@ static void ss_mem_free(ss_mem_snap_t *m) {
     for (int i = 0; i < m->n_spans; i++) free(m->spans[i].nonzero_bits);
     free(m->spans);
     for (int i = 0; i < m->n_chunks; i++) {
-        free(m->chunks[i].page_indices);
-        free(m->chunks[i].lz4_data);
+        if (m->chunks) {
+            free(m->chunks[i].page_indices);
+            free(m->chunks[i].lz4_data);
+        }
     }
     free(m->chunks);
+    if (m->chunks_file_is_tmp && m->chunks_file[0]) unlink(m->chunks_file);
     memset(m, 0, sizeof *m);
+}
+
+static int ss_mem_stream_chunk(ss_mem_snap_t *m, FILE *cf, uint8_t *comp_buf, size_t comp_cap,
+                               uint32_t span_idx, const uint32_t *pidx, uint32_t cnt,
+                               const uint8_t *raw, size_t raw_sz) {
+    size_t csz = compression_encode_buffer(comp_buf, comp_cap, raw, raw_sz, NULL, COMPRESSION_LZ4);
+    const uint8_t *src = comp_buf;
+    if (csz == 0 || csz >= raw_sz) {
+        src = raw;
+        csz = raw_sz;
+    }
+    uint64_t chh[4] = { span_idx, cnt, csz, raw_sz };
+    if (fwrite(chh, 1, sizeof chh, cf) != sizeof chh) return 0;
+    if (cnt && fwrite(pidx, 1, (size_t)cnt * sizeof(uint32_t), cf) != (size_t)cnt * sizeof(uint32_t)) return 0;
+    if (csz && fwrite(src, 1, csz, cf) != csz) return 0;
+    m->n_chunks++;
+    m->total_raw += raw_sz;
+    m->total_comp += csz;
+    return 1;
 }
 
 static int ss_mem_push_chunk(ss_mem_snap_t *m, uint32_t span_idx, const uint32_t *pidx, uint32_t cnt, const uint8_t *raw, size_t raw_sz) {
@@ -250,7 +277,7 @@ static int ss_mem_push_chunk(ss_mem_snap_t *m, uint32_t span_idx, const uint32_t
     return 1;
 }
 
-static int ss_mem_capture(ss_mem_snap_t *out) {
+static int ss_mem_capture(ss_mem_snap_t *out, const char *stream_chunks_path) {
     memset(out, 0, sizeof *out);
     size_t pg = (size_t)getpagesize();
     out->page_size = pg;
@@ -263,10 +290,31 @@ static int ss_mem_capture(ss_mem_snap_t *out) {
     if (!out->spans) return 0;
     out->n_spans = n_raw;
 
+    FILE *cf = NULL;
+    uint8_t *comp_buf = NULL;
+    size_t comp_cap = SS_CHUNK_PAGES * pg + (SS_CHUNK_PAGES * pg) / 16 + 4096;
+    if (stream_chunks_path && *stream_chunks_path) {
+        cf = fopen(stream_chunks_path, "wb");
+        if (cf) {
+            setvbuf(cf, NULL, _IOFBF, 262144);
+            comp_buf = malloc(comp_cap);
+            if (!comp_buf) { fclose(cf); unlink(stream_chunks_path); cf = NULL; }
+            else {
+                strlcpy(out->chunks_file, stream_chunks_path, sizeof out->chunks_file);
+                out->chunks_file_off = 0;
+                out->chunks_file_is_tmp = 1;
+            }
+        }
+    }
+
     uint8_t *staging = malloc(SS_CHUNK_PAGES * pg);
     uint32_t *pidx = malloc(SS_CHUNK_PAGES * sizeof(uint32_t));
-    if (!staging || !pidx) { free(staging); free(pidx); ss_mem_free(out); return 0; }
+    if (!staging || !pidx) {
+        if (cf) fclose(cf);
+        free(comp_buf); free(staging); free(pidx); ss_mem_free(out); return 0;
+    }
 
+    int in_files = dm_guest_in_files();
     for (int s = 0; s < n_raw; s++) {
         uintptr_t lo = raw_spans[s].base & ~(pg - 1);
         uintptr_t hi = (raw_spans[s].base + raw_spans[s].size + pg - 1) & ~(pg - 1);
@@ -281,12 +329,15 @@ static int ss_mem_capture(ss_mem_snap_t *out) {
         sr->nonzero_bits = calloc((np + 63) / 64, sizeof(uint64_t));
         // On Darwin (iOS/macOS), XNU's VM compressor moves cold dirty anonymous pages out of
         // physical RAM with MINCORE_PAGED_OUT (0x20) set and MINCORE_INCORE (0x1) CLEARED!
-        // Furthermore, module .data spans (kind == 1) on iOS are file-backed COW (__DM*W) where
-        // un-faulted pages still hold non-zero initialized data. Only skip anonymous pages (kind != 1)
-        // when NEITHER resident, compressed/paged-out, modified, nor copied.
+        // Module .data spans (kind == 1) and DM_GUEST_FILE spans (MAP_SHARED APFS files) may
+        // hold clean non-resident non-zero pages with mincore == 0, so only use mincore to skip
+        // untouched pages on anonymous spans.
         const unsigned char kLiveMask = MINCORE_INCORE | MINCORE_PAGED_OUT | MINCORE_MODIFIED | MINCORE_MODIFIED_OTHER | MINCORE_COPIED;
-        char *vec = (sr->kind != 1) ? malloc(np) : NULL;
-        if (!sr->nonzero_bits || (sr->kind != 1 && !vec)) { free(vec); free(staging); free(pidx); ss_mem_free(out); return 0; }
+        int skip_mc = (sr->kind == 1) || (in_files && (sr->kind == 2 || sr->kind == 3 || sr->kind == 4));
+        char *vec = !skip_mc ? malloc(np) : NULL;
+        if (!sr->nonzero_bits || (!skip_mc && !vec)) {
+            free(vec); if (cf) fclose(cf); free(comp_buf); free(staging); free(pidx); ss_mem_free(out); return 0;
+        }
         int have_mc = vec && (mincore((void *)lo, sz, vec) == 0);
 
         uint32_t chunk_cnt = 0;
@@ -299,22 +350,35 @@ static int ss_mem_capture(ss_mem_snap_t *out) {
             memcpy(staging + (size_t)chunk_cnt * pg, addr, pg);
             pidx[chunk_cnt++] = (uint32_t)p;
             if (chunk_cnt == SS_CHUNK_PAGES) {
-                if (!ss_mem_push_chunk(out, (uint32_t)s, pidx, chunk_cnt, staging, (size_t)chunk_cnt * pg)) {
-                    free(vec); free(staging); free(pidx); ss_mem_free(out); return 0;
+                int pushed = cf
+                    ? ss_mem_stream_chunk(out, cf, comp_buf, comp_cap, (uint32_t)s, pidx, chunk_cnt, staging, (size_t)chunk_cnt * pg)
+                    : ss_mem_push_chunk(out, (uint32_t)s, pidx, chunk_cnt, staging, (size_t)chunk_cnt * pg);
+                if (!pushed) {
+                    free(vec); if (cf) fclose(cf); free(comp_buf); free(staging); free(pidx); ss_mem_free(out); return 0;
                 }
                 chunk_cnt = 0;
             }
         }
         if (chunk_cnt > 0) {
-            if (!ss_mem_push_chunk(out, (uint32_t)s, pidx, chunk_cnt, staging, (size_t)chunk_cnt * pg)) {
-                free(vec); free(staging); free(pidx); ss_mem_free(out); return 0;
+            int pushed = cf
+                ? ss_mem_stream_chunk(out, cf, comp_buf, comp_cap, (uint32_t)s, pidx, chunk_cnt, staging, (size_t)chunk_cnt * pg)
+                : ss_mem_push_chunk(out, (uint32_t)s, pidx, chunk_cnt, staging, (size_t)chunk_cnt * pg);
+            if (!pushed) {
+                free(vec); if (cf) fclose(cf); free(comp_buf); free(staging); free(pidx); ss_mem_free(out); return 0;
             }
         }
         free(vec);
     }
 
+    int flush_ok = 1;
+    if (cf) {
+        if (fflush(cf) != 0) flush_ok = 0;
+        if (fclose(cf) != 0) flush_ok = 0;
+    }
+    free(comp_buf);
     free(staging);
     free(pidx);
+    if (!flush_ok) { ss_mem_free(out); return 0; }
     return 1;
 }
 
@@ -343,10 +407,12 @@ static int ss_mem_restore(const ss_mem_snap_t *m, uint64_t saved_img_lo, uint64_
 
     // 1. Zero out any currently-live non-zero pages that were zero at snapshot time (in-place!)
     const unsigned char kLiveMask = MINCORE_INCORE | MINCORE_PAGED_OUT | MINCORE_MODIFIED | MINCORE_MODIFIED_OTHER | MINCORE_COPIED;
+    int in_files = dm_guest_in_files();
     for (int s = 0; s < m->n_spans; s++) {
         const ss_span_rec_t *sr = &m->spans[s];
         if (!sr->npages || !sr->nonzero_bits) continue;
-        char *vec = (sr->kind != 1) ? malloc(sr->npages) : NULL;
+        int skip_mc = (sr->kind == 1) || (in_files && (sr->kind == 2 || sr->kind == 3 || sr->kind == 4));
+        char *vec = !skip_mc ? malloc(sr->npages) : NULL;
         int have_mc = vec && (mincore((void *)sr->base, sr->size, vec) == 0);
         for (size_t p = 0; p < sr->npages; p++) {
             if ((sr->nonzero_bits[p >> 6] >> (p & 63)) & 1u) continue;
@@ -358,8 +424,59 @@ static int ss_mem_restore(const ss_mem_snap_t *m, uint64_t saved_img_lo, uint64_
     }
 
     // 2. Decompress each LZ4 chunk and write changed pages IN-PLACE (keeps zero-copy MTLBuffers coherent!)
-    //    When loading across sessions with a different host ASLR slide (img_delta != 0),
-    //    relocate any 8-byte host code/data pointers (HLE GOT slots, NVN thunks) in staging before writing.
+    //    When chunks are streamed on disk (m->chunks_file), read them sequentially with O(1) RAM (~8.5 MiB).
+    if (m->chunks_file[0] && m->n_chunks > 0) {
+        FILE *cf = fopen(m->chunks_file, "rb");
+        if (!cf) { free(staging); return 0; }
+        setvbuf(cf, NULL, _IOFBF, 262144);
+        if (fseeko(cf, (off_t)m->chunks_file_off, SEEK_SET) != 0) { fclose(cf); free(staging); return 0; }
+        size_t comp_cap = SS_CHUNK_PAGES * pg + (SS_CHUNK_PAGES * pg) / 16 + 4096;
+        uint8_t *comp_buf = malloc(comp_cap);
+        uint32_t *pidx = malloc(SS_CHUNK_PAGES * sizeof(uint32_t));
+        if (!comp_buf || !pidx) { fclose(cf); free(comp_buf); free(pidx); free(staging); return 0; }
+        int ok = 1;
+        for (int c = 0; c < m->n_chunks; c++) {
+            uint64_t chh[4];
+            if (fread(chh, 1, sizeof chh, cf) != sizeof chh) { ok = 0; break; }
+            uint32_t span_idx = (uint32_t)chh[0];
+            uint32_t page_count = (uint32_t)chh[1];
+            size_t lz4_size = (size_t)chh[2];
+            size_t raw_size = (size_t)chh[3];
+            if (span_idx >= (uint32_t)m->n_spans || page_count > SS_CHUNK_PAGES || raw_size > SS_CHUNK_PAGES * pg) { ok = 0; break; }
+            if (lz4_size > comp_cap) {
+                uint8_t *nb = realloc(comp_buf, lz4_size);
+                if (!nb) { ok = 0; break; }
+                comp_buf = nb; comp_cap = lz4_size;
+            }
+            if (page_count && fread(pidx, 1, (size_t)page_count * sizeof(uint32_t), cf) != (size_t)page_count * sizeof(uint32_t)) { ok = 0; break; }
+            if (lz4_size && fread(comp_buf, 1, lz4_size, cf) != lz4_size) { ok = 0; break; }
+            const ss_span_rec_t *sr = &m->spans[span_idx];
+            const uint8_t *src = NULL;
+            if (lz4_size == raw_size) {
+                if (img_delta) ss_reloc_words(comp_buf, raw_size, saved_img_lo, saved_img_hi, img_delta);
+                src = comp_buf;
+            } else {
+                size_t dec = compression_decode_buffer(staging, raw_size, comp_buf, lz4_size, NULL, COMPRESSION_LZ4);
+                if (dec != raw_size) {
+                    LOG("[RED] savestate: LZ4 decode mismatch chunk %d (%zu != %zu)", c, dec, raw_size);
+                    ok = 0; break;
+                }
+                if (img_delta) ss_reloc_words(staging, raw_size, saved_img_lo, saved_img_hi, img_delta);
+                src = staging;
+            }
+            for (uint32_t i = 0; i < page_count; i++) {
+                uint8_t *dst = (uint8_t *)(sr->base + (size_t)pidx[i] * pg);
+                const uint8_t *sp = src + (size_t)i * pg;
+                if (memcmp(dst, sp, pg) != 0) memcpy(dst, sp, pg);
+            }
+        }
+        fclose(cf);
+        free(comp_buf);
+        free(pidx);
+        free(staging);
+        return ok;
+    }
+
     for (int c = 0; c < m->n_chunks; c++) {
         const ss_chunk_t *ch = &m->chunks[c];
         const ss_span_rec_t *sr = &m->spans[ch->span_idx];
@@ -579,12 +696,30 @@ static int ss_write_slot_to_disk(int slot, const ss_slot_t *s) {
             ok = fw_all(f, sr->nonzero_bits, ((sr->npages + 63) / 64) * sizeof(uint64_t));
         }
     }
-    for (int i = 0; ok && i < s->mem.n_chunks; i++) {
-        const ss_chunk_t *ch = &s->mem.chunks[i];
-        uint64_t chh[4] = { ch->span_idx, ch->page_count, ch->lz4_size, ch->raw_size };
-        ok = fw_all(f, chh, sizeof chh);
-        if (ok && ch->page_count) ok = fw_all(f, ch->page_indices, (size_t)ch->page_count * sizeof(uint32_t));
-        if (ok && ch->lz4_size) ok = fw_all(f, ch->lz4_data, ch->lz4_size);
+    if (ok && s->mem.chunks_file[0] && s->mem.n_chunks > 0) {
+        FILE *cf = fopen(s->mem.chunks_file, "rb");
+        if (!cf) { ok = 0; }
+        else {
+            uint8_t *cpbuf = malloc(1u << 20);
+            if (!cpbuf) { ok = 0; }
+            else {
+                for (;;) {
+                    size_t nr = fread(cpbuf, 1, 1u << 20, cf);
+                    if (nr > 0 && !fw_all(f, cpbuf, nr)) { ok = 0; break; }
+                    if (nr < (1u << 20)) { if (ferror(cf)) ok = 0; break; }
+                }
+                free(cpbuf);
+            }
+            fclose(cf);
+        }
+    } else {
+        for (int i = 0; ok && i < s->mem.n_chunks; i++) {
+            const ss_chunk_t *ch = &s->mem.chunks[i];
+            uint64_t chh[4] = { ch->span_idx, ch->page_count, ch->lz4_size, ch->raw_size };
+            ok = fw_all(f, chh, sizeof chh);
+            if (ok && ch->page_count) ok = fw_all(f, ch->page_indices, (size_t)ch->page_count * sizeof(uint32_t));
+            if (ok && ch->lz4_size) ok = fw_all(f, ch->lz4_data, ch->lz4_size);
+        }
     }
 
     if (ok && gpu_blob_len) ok = fw_all(f, gpu_blob, gpu_blob_len);
@@ -776,25 +911,18 @@ static int ss_load_slot_from_disk(int slot, char *err_out, size_t err_n) {
         }
     }
     if (ok && h.mem_n_chunks) {
-        tmp.mem.chunks = calloc(h.mem_n_chunks, sizeof(ss_chunk_t));
-        if (!tmp.mem.chunks) ok = 0;
+        // Stream chunks directly from state.bin during restore instead of loading hundreds of MB / GB into RAM
+        strlcpy(tmp.mem.chunks_file, path, sizeof tmp.mem.chunks_file);
+        off_t coff = ftello(f);
+        if (coff < 0) ok = 0;
+        else tmp.mem.chunks_file_off = (uint64_t)coff;
+        tmp.mem.chunks_file_is_tmp = 0;
         for (uint32_t i = 0; ok && i < h.mem_n_chunks; i++) {
             uint64_t chh[4];
             ok = fr_all(f, chh, sizeof chh);
             if (!ok) break;
-            ss_chunk_t *ch = &tmp.mem.chunks[i];
-            ch->span_idx = (uint32_t)chh[0];
-            ch->page_count = (uint32_t)chh[1];
-            ch->lz4_size = (size_t)chh[2];
-            ch->raw_size = (size_t)chh[3];
-            if (ch->page_count) {
-                ch->page_indices = malloc((size_t)ch->page_count * sizeof(uint32_t));
-                ok = ch->page_indices && fr_all(f, ch->page_indices, (size_t)ch->page_count * sizeof(uint32_t));
-            }
-            if (ok && ch->lz4_size) {
-                ch->lz4_data = malloc(ch->lz4_size);
-                ok = ch->lz4_data && fr_all(f, ch->lz4_data, ch->lz4_size);
-            }
+            uint64_t skip = chh[1] * sizeof(uint32_t) + chh[2];
+            if (skip && fseeko(f, (off_t)skip, SEEK_CUR) != 0) ok = 0;
         }
     }
 
@@ -832,12 +960,14 @@ static int ss_load_slot_from_disk(int slot, char *err_out, size_t err_n) {
     pthread_mutex_lock(&g_ss_mu);
     ss_slot_t *dst = &g_slots[slot];
     dm_ss_slot_info_t keep_info = dst->info;
+    uint64_t keep_sid = dst->saved_session_id;
     ss_slot_clear_ram(dst);
     *dst = tmp;
     dst->occupied = 1;
     dst->live_in_ram = 1;
     dst->has_disk_state = 1;
-    dst->loaded_from_disk = 1;
+    dst->saved_session_id = keep_sid;
+    dst->loaded_from_disk = (keep_sid != g_ss_session_id);
     dst->info = keep_info;
     dst->info.occupied = 1;
     dst->info.live_session = 1;
@@ -1133,8 +1263,14 @@ int dm_ss_save_now(int slot, const uint8_t *rgba_thumb, int thumb_w, int thumb_h
     }
     dm_nvn_ss_drain();
 
-    // 3. Snapshot guest clock, SVC memory maps, guest RAM (LZ4), NVN GPU registries + VRAM,
+    // 3. Snapshot guest clock, SVC memory maps, guest RAM (LZ4 streamed to disk), NVN GPU registries + VRAM,
     //    FS mounts/fds + APFS save dir, audio/audren/VI state, and Mach-O binary identity.
+    char dir[1200], tpath[1280], chunks_tmp[1280];
+    slot_dir_path(slot, dir, sizeof dir);
+    mkdir_p(dir);
+    chunks_tmp[0] = 0;
+    if (g_ss_dir[0]) snprintf(chunks_tmp, sizeof chunks_tmp, "%s/chunks.tmp", dir);
+
     uint64_t saved_ns = 0, saved_frame = 0;
     dm_clock_ss_save(&saved_ns, &saved_frame);
 
@@ -1143,7 +1279,7 @@ int dm_ss_save_now(int slot, const uint8_t *rgba_thumb, int thumb_w, int thumb_h
 
     ss_mem_snap_t mem;
     memset(&mem, 0, sizeof mem);
-    if (ok) ok = ss_mem_capture(&mem);
+    if (ok) ok = ss_mem_capture(&mem, chunks_tmp[0] ? chunks_tmp : NULL);
 
     uint32_t gpu_tex = 0; uint64_t gpu_raw = 0, gpu_comp = 0;
     dm_ss_gpu_t *gpu = ok ? dm_nvn_ss_capture(&gpu_tex, &gpu_raw, &gpu_comp) : NULL;
@@ -1158,9 +1294,6 @@ int dm_ss_save_now(int slot, const uint8_t *rgba_thumb, int thumb_w, int thumb_h
     dm_audren_ss_save(&audren_h0, &audren_h1, &audren_open);
     uint64_t vi_vsync_ev = dm_vi_ss_get_vsync();
 
-    char dir[1200], tpath[1280];
-    slot_dir_path(slot, dir, sizeof dir);
-    mkdir_p(dir);
     if (ok) dm_fs_ss_save(dir);
 
     tpath[0] = 0;
@@ -1255,14 +1388,20 @@ int dm_ss_save_now(int slot, const uint8_t *rgba_thumb, int thumb_w, int thumb_h
 
     int disk_ok = ss_write_slot_to_disk(slot, dst);
     dst->has_disk_state = disk_ok;
+    dst->saved_session_id = g_ss_session_id;
     write_slot_meta(slot, &dst->info);
+    if (disk_ok) {
+        // Release RAM buffers immediately once persisted to disk so high-footprint games (e.g. Switch 2 / iOS)
+        // never retain snapshot copies in physical RAM; subsequent loads stream straight from state.bin.
+        ss_slot_clear_ram(dst);
+    }
     if (slot > 0) g_ss_last_slot = slot;
     pthread_mutex_unlock(&g_ss_mu);
 
     double ms = (double)(now_ns() - t0) / 1e6;
     LOG("savestate: saved slot %d in %.1f ms (%.1f MB -> %.1f MB LZ4, %u threads, %u GPU textures, bigstack=%zu B, disk=%d)",
-        slot, ms, (mem.total_raw + gpu_raw) / 1048576.0, (mem.total_comp + gpu_comp) / 1048576.0,
-        (unsigned)world.n_threads, gpu_tex, caller_host_stack_len, disk_ok);
+        slot, ms, (dst->info.raw_bytes) / 1048576.0, (dst->info.compressed_bytes) / 1048576.0,
+        (unsigned)dst->info.thread_count, gpu_tex, caller_host_stack_len, disk_ok);
     return 1;
 }
 
@@ -1377,6 +1516,7 @@ static void ss_load_on_scratch(void *arg) {
     if (ok && img_delta && target_ctx.pc >= s->saved_img_lo && target_ctx.pc < s->saved_img_hi) {
         target_ctx.pc += (uint64_t)img_delta;
     }
+    if (g_slots[slot].has_disk_state) ss_slot_clear_ram(&g_slots[slot]);
     pthread_mutex_unlock(&g_ss_mu);
 
     // 8. Resume all guest threads, audio/audren, & unfreeze clock

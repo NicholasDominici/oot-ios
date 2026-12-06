@@ -943,6 +943,9 @@ void own_ss_enum_live_textures_ex(void (*cb)(id<MTLTexture> tex, const void *ali
         if (!v || CFSetContainsValue(seen, v)) continue;
         id obj = (__bridge id)v;
         if (![obj conformsToProtocol:@protocol(MTLTexture)]) continue;
+        id<MTLTexture> tex = (id<MTLTexture>)obj;
+        if (!(tex.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite))) continue;
+        if (tex.storageMode == MTLStorageModeMemoryless || tex.parentTexture || tex.buffer || tex.isSparse) continue;
         CFSetAddValue(seen, v);
         alias_key ak;
         memcpy(&ak, g_alias.keys + (size_t)i * g_alias.klen, sizeof ak);
