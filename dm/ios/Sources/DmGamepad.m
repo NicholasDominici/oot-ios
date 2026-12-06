@@ -198,6 +198,9 @@ static const CGFloat
     K_PILL_DX = 56, K_PILL_Y = 24, K_PILL_W = 54, K_PILL_H = 28,   // − / +: centre from the screen's midline (the middle goes to the layout button) and from the top, size
     K_MENU_R = 15,                                  // menu button: top centre, level with − / +; it takes a touch within 1.6 times this (at least 22 points, half of a 44-point target)
     K_STICK_X = 96, K_STICK_R = 90, K_KNOB_R = 35,  // left stick (~17% larger): mirrors the diamond symmetrically for effortless thumb grip
+    K_FOLDED_STICK_SCALE = 0.85,                    // 15% smaller left stick when folded on the Duo cover screen
+    K_FOLDED_STICK_X = 82.5, K_FOLDED_PAD_Y = 82.5, // keeps the same 6*u outer edge margin as unfolded vertical
+    K_FOLDED_LOW_X = 221,                           // D-pad keeps the same 16*u gap from the 15%-smaller folded stick
     K_STICK_GRAB = 1.55,                            // generous grab radius around the ring centre (times the ring radius)
     K_STICK_DRIFT = 0.65,                           // dynamic left-stick centre max shift from home (times the ring radius)
     K_FULL = 0.78,                                  // full tilt at this fraction of the ring radius (the knob still travels to the ring edge)
@@ -431,14 +434,17 @@ static DmDSSkin *dm_ds_skin_for_game(void) {
 
 // ---- Layout (points; computed inside the safe area) ----
 - (void)arrange:(DmLayout)layout {
-    if (CGRectEqualToRect(_layout.controls, layout.controls) && CGRectEqualToRect(_layout.game, layout.game) && _layout.separated == layout.separated && _layout.topSafeOnly == layout.topSafeOnly && _layout.customPicture == layout.customPicture && _layout.foldTop == layout.foldTop) return;
+    if (CGRectEqualToRect(_layout.controls, layout.controls) && CGRectEqualToRect(_layout.game, layout.game) && _layout.separated == layout.separated && _layout.topSafeOnly == layout.topSafeOnly && _layout.customPicture == layout.customPicture && _layout.folded == layout.folded && _layout.foldTop == layout.foldTop) return;
     [self reset];   // A finger held across a pose change must not leave a key or game touch stuck.
     _layout = layout;
     [self setNeedsLayout];
 }
-- (CGRect)safe { return CGRectIntersection(_layout.controls, UIEdgeInsetsInsetRect(self.bounds, dm_game_safe_insets(self.bounds, self.safeAreaInsets, _layout.topSafeOnly))); }
-- (CGRect)corner { if (_layout.separated) return self.safe; UIEdgeInsets i = self.safeAreaInsets; i.left *= K_CORNER_IN; i.right *= K_CORNER_IN; return UIEdgeInsetsInsetRect(self.bounds, i); }   // the rectangle the bottom-corner controls use
-- (CGFloat)u { if (_layout.separated) { CGRect s = self.safe; return MIN(MIN(s.size.height / 430.0, s.size.width / 700.0), 1.3); } return MIN(self.bounds.size.height / 430.0, 1.3); }   // 1 = 430 points tall (iPhone Pro Max landscape)
+- (CGRect)safe {
+    UIEdgeInsets i = _layout.folded ? UIEdgeInsetsMake(self.safeAreaInsets.top, 0, 0, 0) : dm_game_safe_insets(self.bounds, self.safeAreaInsets, _layout.topSafeOnly);
+    return CGRectIntersection(_layout.controls, UIEdgeInsetsInsetRect(self.bounds, i));
+}
+- (CGRect)corner { if (_layout.separated || _layout.folded) return self.safe; UIEdgeInsets i = self.safeAreaInsets; i.left *= K_CORNER_IN; i.right *= K_CORNER_IN; return UIEdgeInsetsInsetRect(self.bounds, i); }   // the rectangle the bottom-corner controls use
+- (CGFloat)u { if (_layout.separated || _layout.folded) { CGRect s = self.safe; return MIN(MIN(s.size.height / 430.0, s.size.width / 700.0), 1.3); } return MIN(self.bounds.size.height / 430.0, 1.3); }   // 1 = 430 points tall (iPhone Pro Max landscape)
 static CGPoint side(CGRect s, int right, CGFloat dx, CGFloat y) { return CGPointMake(right ? CGRectGetMaxX(s) - dx : CGRectGetMinX(s) + dx, y); }
 - (BOOL)portraitControls { return !_dsSkin && _layout.separated && self.bounds.size.height > self.bounds.size.width; }
 - (CGPoint)portraitThumbCenter:(BOOL)right {
@@ -446,13 +452,14 @@ static CGPoint side(CGRect s, int right, CGFloat dx, CGFloat y) { return CGPoint
     return CGPointMake(CGRectGetMinX(s) + s.size.width * (right ? 0.72 : 0.28),
                        CGRectGetMinY(s) + s.size.height * 0.58);
 }
+- (BOOL)dsFaceMetrics { return (_dsSkin != nil && _layout.separated) || _layout.folded; }
 - (CGPoint)faceCenter { CGRect s = self.corner; CGFloat u = self.u;
     if (self.portraitControls) return [self portraitThumbCenter:YES];
-    BOOL ds = _dsSkin != nil && _layout.separated;
+    BOOL ds = self.dsFaceMetrics;
     CGFloat edge = _layout.separated ? self.faceGap + self.faceHitR : 0;
     return side(s, 1, MAX((ds ? DM_DS_FACE_X : K_FACE_X) * u, edge), CGRectGetMaxY(s) - MAX((ds ? DM_DS_PAD_Y : K_PAD_Y) * u, edge)); }
-- (CGFloat)faceGap { return (_dsSkin && _layout.separated ? DM_DS_FACE_GAP : K_FACE_GAP) * self.u; }
-- (CGFloat)faceR { return (_dsSkin && _layout.separated ? DM_DS_FACE_R : K_FACE_R) * self.u; }
+- (CGFloat)faceGap { return (self.dsFaceMetrics ? DM_DS_FACE_GAP : K_FACE_GAP) * self.u; }
+- (CGFloat)faceR { return (self.dsFaceMetrics ? DM_DS_FACE_R : K_FACE_R) * self.u; }
 - (CGFloat)faceHitR { return MAX(self.faceR * 1.25, _layout.separated ? 22 : 0); }
 - (CGPoint)facePos:(int)b { CGPoint c = self.faceCenter; CGFloat g = self.faceGap;
     switch (b) { case B_A: return CGPointMake(c.x + g, c.y); case B_B: return CGPointMake(c.x, c.y + g); case B_X: return CGPointMake(c.x, c.y - g); default: return CGPointMake(c.x - g, c.y); } }
@@ -462,8 +469,10 @@ static CGPoint side(CGRect s, int right, CGFloat dx, CGFloat y) { return CGPoint
         if (_full) p.x -= self.dpadR + 6 * self.u;
         return p;
     }
-    CGRect s = self.corner;
-    return side(s, 0, K_STICK_X * self.u, CGRectGetMaxY(s) - K_PAD_Y * self.u);
+    CGRect s = self.corner; CGFloat u = self.u;
+    CGFloat sx = _layout.folded ? K_FOLDED_STICK_X : K_STICK_X;
+    CGFloat sy = _layout.folded ? K_FOLDED_PAD_Y : K_PAD_Y;
+    return side(s, 0, sx * u, CGRectGetMaxY(s) - sy * u);
 }
 - (CGPoint)clampedLeftCenterForPoint:(CGPoint)p {
     CGPoint home = self.stickHome;
@@ -484,7 +493,8 @@ static CGPoint side(CGRect s, int right, CGFloat dx, CGFloat y) { return CGPoint
     return c;
 }
 - (CGPoint)stickCentre:(int)i { return i ? _rCentre : (_stick[0] ? _lCentre : self.stickHome); }
-- (CGFloat)stickR:(int)i { return (i ? K_RSTICK_R : K_STICK_R) * self.u; }
+- (CGFloat)stickR:(int)i { return (i ? K_RSTICK_R : K_STICK_R * (_layout.folded ? K_FOLDED_STICK_SCALE : 1.0)) * self.u; }
+- (CGFloat)stickKnobR { return K_KNOB_R * (_layout.folded ? K_FOLDED_STICK_SCALE : 1.0) * self.u; }
 - (BOOL)inLeftOpenArea:(CGPoint)p { CGRect b = _layout.controls; return _layout.separated && p.x < CGRectGetMidX(b); }
 - (BOOL)inRightArea:(CGPoint)p { CGRect b = _layout.controls; return p.x >= CGRectGetMaxX(b) - b.size.width * K_RSWIPE; }
 - (CGPoint)dpadCenter {
@@ -494,7 +504,8 @@ static CGPoint side(CGRect s, int right, CGFloat dx, CGFloat y) { return CGPoint
         return p;
     }
     CGRect s = self.corner; CGFloat u = self.u;
-    return side(s, 0, K_LOW_X * u, CGRectGetMaxY(s) - K_LOW_Y * u);
+    CGFloat lx = _layout.folded ? K_FOLDED_LOW_X : K_LOW_X;
+    return side(s, 0, lx * u, CGRectGetMaxY(s) - K_LOW_Y * u);
 }
 - (CGFloat)dpadR { return K_DPAD_R * self.u; }
 static BOOL isDrop(int b) { return b == B_ZL || b == B_L || b == B_ZR || b == B_R; }
@@ -824,7 +835,7 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
     _ring.bounds = CGRectMake(0, 0, 2 * sr, 2 * sr);
     setPath(_ring, circlePath(CGPointMake(sr, sr), sr));
     _ring.position = self.stickHome;
-    CGFloat k = K_KNOB_R * u; _knob.bounds = CGRectMake(0, 0, 2 * k, 2 * k);
+    CGFloat k = self.stickKnobR; _knob.bounds = CGRectMake(0, 0, 2 * k, 2 * k);
     setPath(_knob, circlePath(CGPointMake(k, k), k));
     CAShapeLayer *in = (CAShapeLayer *)_knob.sublayers.firstObject; CGPathRef ip = circlePath(CGPointMake(k, k), k * 0.62);
     in.frame = _knob.bounds; in.path = ip; CGPathRelease(ip);
@@ -836,7 +847,7 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
             DmDSSkinGeometry g = {0};
             g.unit = u; g.deckRect = deckRect; g.controlsRect = _layout.controls;
             g.faceCenter = self.faceCenter; g.faceGap = self.faceGap; g.faceR = self.faceR;
-            g.stickCenter = self.stickHome; g.stickRingR = [self stickR:0]; g.stickKnobR = K_KNOB_R * u;
+            g.stickCenter = self.stickHome; g.stickRingR = [self stickR:0]; g.stickKnobR = k;
             g.dpadCenter = self.dpadCenter; g.dpadR = self.dpadR; g.dpadArmW = K_ARM_W * u;
             g.zlCenter = [self dropCenter:B_ZL]; g.zlR = [self dropR:B_ZL];
             g.lCenter = [self dropCenter:B_L]; g.lR = [self dropR:B_L];

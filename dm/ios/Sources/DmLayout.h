@@ -5,7 +5,13 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-typedef struct { CGRect game, controls; BOOL separated, topSafeOnly, customPicture; CGFloat foldTop; } DmLayout;
+typedef struct { CGRect game, controls; BOOL separated, topSafeOnly, customPicture, folded; CGFloat foldTop; } DmLayout;
+
+// iPhone Duo folded cover display in landscape (~678x466 pt): distinct from standard
+// wide phones (width >= 844 or height <= 390), iPads (width >= 1024), and Duo inner display (951x669).
+static inline BOOL dm_is_duo_cover_landscape(CGRect b) {
+    return b.size.width > b.size.height && b.size.width >= 600 && b.size.width < 760 && b.size.height >= 430 && b.size.height < 520;
+}
 
 // Rotation (DM_ROTATION, a launcher and in-game menu setting): auto, landscape or portrait. auto gives `automatic`: every orientation for the view controllers, so the app's own list
 // decides, and for the app (front_ios_app_orientations) its Info.plist list for the device: the phone's two landscapes, the iPad's four. landscape locks the two landscapes, portrait
@@ -44,7 +50,7 @@ static inline CGRect dm_horizontal_division(CGRect b, CGRect division) {
 }
 
 static inline DmLayout dm_layout(CGRect b, UIEdgeInsets insets, BOOL partiallyOpen, CGRect division, CGFloat aspect) {
-    DmLayout l = { dm_aspect_fit(b, aspect), b, NO, NO, NO, 0 };
+    DmLayout l = { dm_aspect_fit(b, aspect), b, NO, NO, NO, NO, 0 };
     if (CGRectIsEmpty(b)) return l;
     division = dm_horizontal_division(b, division);
     BOOL portrait = b.size.height > b.size.width;
@@ -61,7 +67,7 @@ static inline DmLayout dm_layout(CGRect b, UIEdgeInsets insets, BOOL partiallyOp
 }
 
 // The picture is on a TV (front_ios.m DmTVSceneDelegate): the controls take the whole view and no touch goes to the game's touch screen (the game is docked there).
-static inline DmLayout dm_layout_pad_only(CGRect b) { return (DmLayout){ CGRectZero, b, NO, NO, NO, 0 }; }
+static inline DmLayout dm_layout_pad_only(CGRect b) { return (DmLayout){ CGRectZero, b, NO, NO, NO, NO, 0 }; }
 
 // Custom landscape viewport (DM_VIEWPORT_CUSTOM): scales the fitted landscape picture to 60–100% and moves it within b by signed
 // fractions of the available travel on each axis (-1 left/top, 0 center, 1 right/bottom), keeping its aspect ratio and the overlay controls in place.
