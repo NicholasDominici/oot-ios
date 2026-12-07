@@ -30,13 +30,6 @@ Built on **[seedds/nxnative](https://github.com/seedds/nxnative)** (snapshot `39
   - Accessible from the in-game menu on iPhone/iPad/Duo (`Save States`), the `States` menu on macOS (`⌘⇧L`), or `ZL + ZR + Minus` on any controller
 - **iCloud Drive save sync** (works with Free Apple IDs via Files/iCloud Drive folder bookmarks) and **local Files/Finder saves** (`Documents/save`)
 
-## Requirements
-
-- **Mac:** Apple Silicon, macOS 26.6 or later, [Xcode](https://developer.apple.com/download/all/?q=Xcode%2027.2) 27.2 with the Metal toolchain and iOS platform, Homebrew, and arm64 Python 3.12+
-- **iPhone / iPhone Duo:** A17 Pro or later, iOS 26 or later (iOS 27+ for Duo hinge/display APIs)
-- **iPad:** M1 or later, iPadOS 26 or later
-- **Game files:** Your own `0400486024DEC000` (`v131072` / 1.1.1) [NUP](https://github.com/a55uka/nup) file or dump folder (no `prod.keys` required for Switch 2 NUP/dump inputs)
-
 ## How to play
 
 **1. Install tools (once, using Xcode 27.2):**
@@ -71,6 +64,13 @@ python3 scripts/build_ipa_from_nsp.py "/path/to/The Legend of Zelda Ocarina of T
 ```
 
 For full runtime options, controls, saves, and troubleshooting, see [Playing](docs/playing.md), [Settings](docs/settings.md), the [Ocarina of Time technical notes](dm/games/0400486024DEC000/README.md), and the [preserved upstream nxnative README](README.upstream.md).
+
+## Requirements
+
+- **Mac:** Apple Silicon, macOS 26.6 or later, [Xcode](https://developer.apple.com/download/all/?q=Xcode%2027.2) 27.2 with the Metal toolchain and iOS platform, Homebrew, and arm64 Python 3.12+
+- **iPhone / iPhone Duo:** A17 Pro or later, iOS 26 or later (iOS 27+ for Duo hinge/display APIs)
+- **iPad:** M1 or later, iPadOS 26 or later
+- **Game files:** Your own `0400486024DEC000` (`v131072` / 1.1.1) [NUP](https://github.com/a55uka/nup) file or dump folder (no `prod.keys` required for Switch 2 NUP/dump inputs)
 
 ## Community front ends
 
