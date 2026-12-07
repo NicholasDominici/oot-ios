@@ -47,6 +47,9 @@ int thr_limit_used(void) { return 0; }
 int dm_ue_heap_owns(uint64_t a, uint64_t n) { (void)a; (void)n; return 0; }
 void gate_obs_set(int id, void (*fn)(uint64_t *, int)) { (void)id; (void)fn; }
 void dm_guest_write_prepare(void *addr, size_t size) { (void)addr; (void)size; g_prep_calls++; }
+void *dm_tls_user_exc_addr(void) { return NULL; }
+void dm_tls_arena_range(uintptr_t *base, size_t *committed_bytes) { if (base) *base = 0; if (committed_bytes) *committed_bytes = 0; }
+void dm_tls_detach_host_thread(void) {}
 module_t *module_of(const void *p) {
     uintptr_t a = (uintptr_t)p;
     for (int i = 0; i < g_nmod; ++i) {

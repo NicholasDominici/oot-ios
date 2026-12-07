@@ -29170,7 +29170,7 @@ void mtl_ss_capture_preload_frame(id<MTLTexture> src, const int crop[4]) {
     td.usage = MTLTextureUsageShaderRead;
     id<MTLTexture> copy = [g_dev newTextureWithDescriptor:td];
     if (!copy) return;
-    id<MTLCommandBuffer> cb = [g_q commandBuffer];
+    id<MTLCommandBuffer> cb = cl_cb();
     id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
     [b copyFromTexture:raw
            sourceSlice:0

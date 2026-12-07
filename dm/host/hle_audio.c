@@ -1752,6 +1752,11 @@ void dm_audio_ss_pause(int on) {
     }
 }
 
+__attribute__((weak)) void dm_audren_ss_save_rev(uint8_t out[544]) { memset(out, 0, 544); }
+__attribute__((weak)) void dm_audren_ss_restore_rev(const uint8_t in[544]) { (void)in; }
+__attribute__((weak)) int dm_codec_video_ss_save(uint8_t **out_buf, size_t *out_len) { if (out_buf) *out_buf = NULL; if (out_len) *out_len = 0; return 1; }
+__attribute__((weak)) int dm_codec_video_ss_restore(const uint8_t *cv_buf, size_t cv_len) { (void)cv_buf; (void)cv_len; return 1; }
+
 int dm_audio_ss_save(uint8_t **buf_out, size_t *len_out) {
     if (buf_out) *buf_out = NULL;
     if (len_out) *len_out = 0;
@@ -1780,12 +1785,10 @@ int dm_audio_ss_save(uint8_t **buf_out, size_t *len_out) {
         for (uint32_t k = 0; k < rn; k++) r->rel[k] = (uint64_t)(uintptr_t)a->rel[(rh + k) & (RELMAX - 1)];
     }
     pthread_mutex_unlock(&g_aos_lock);
-    __attribute__((weak)) extern void dm_audren_ss_save_rev(uint8_t out[544]);
-    __attribute__((weak)) extern int dm_codec_video_ss_save(uint8_t **out_buf, size_t *out_len);
     uint8_t *cv_buf = NULL; size_t cv_len = 0;
-    if (dm_codec_video_ss_save) dm_codec_video_ss_save(&cv_buf, &cv_len);
+    dm_codec_video_ss_save(&cv_buf, &cv_len);
     size_t base_sz = 4 + (size_t)n * sizeof(ss_aout_rec_t);
-    size_t arv_sz = dm_audren_ss_save_rev ? (4 + 544) : 0;
+    size_t arv_sz = 4 + 544;
     size_t cvd_sz = cv_buf ? (8 + cv_len) : 0;
     size_t sz = base_sz + arv_sz + cvd_sz;
     uint8_t *buf = malloc(sz);
@@ -1793,7 +1796,7 @@ int dm_audio_ss_save(uint8_t **buf_out, size_t *len_out) {
     memcpy(buf, &n, 4);
     if (n) memcpy(buf + 4, recs, (size_t)n * sizeof(ss_aout_rec_t));
     size_t off = base_sz;
-    if (dm_audren_ss_save_rev) {
+    {
         uint32_t magic = 0x31565241u;   // "ARV1"
         memcpy(buf + off, &magic, 4);
         dm_audren_ss_save_rev(buf + off + 4);
@@ -1818,8 +1821,7 @@ int dm_audio_ss_restore(const uint8_t *buf, size_t len) {
     size_t base_sz = 4 + (size_t)n * sizeof(ss_aout_rec_t);
     if (n > AOMAX || base_sz > len) return 0;
     size_t off = base_sz;
-    __attribute__((weak)) extern void dm_audren_ss_restore_rev(const uint8_t in[544]);
-    if (dm_audren_ss_restore_rev && off + 4 + 544 <= len) {
+    if (off + 4 + 544 <= len) {
         uint32_t magic = 0;
         memcpy(&magic, buf + off, 4);
         if (magic == 0x31565241u) {
@@ -1827,8 +1829,7 @@ int dm_audio_ss_restore(const uint8_t *buf, size_t len) {
             off += 4 + 544;
         }
     }
-    __attribute__((weak)) extern int dm_codec_video_ss_restore(const uint8_t *cv_buf, size_t cv_len);
-    if (dm_codec_video_ss_restore && off + 8 <= len) {
+    if (off + 8 <= len) {
         uint32_t magic = 0, clen = 0;
         memcpy(&magic, buf + off, 4);
         memcpy(&clen, buf + off + 4, 4);

@@ -48,11 +48,14 @@ uint64_t dm_entropy64(void) { return 0; }
 int thr_limit_used(void) { return 0; }
 int dm_ue_heap_owns(uint64_t a, uint64_t n) { (void)a; (void)n; return 0; } // No Unreal allocator is installed in this fixture.
 void dm_guest_write_prepare(void *addr, size_t size) { (void)addr; (void)size; }
+void *dm_tls_user_exc_addr(void) { return NULL; }
+void dm_tls_arena_range(uintptr_t *base, size_t *committed_bytes) { if (base) *base = 0; if (committed_bytes) *committed_bytes = 0; }
+void dm_tls_detach_host_thread(void) {}
 // This fixture calls the SVC dispatcher directly, without rewritten guest gates.
 void gate_obs_set(int id, void (*fn)(uint64_t *, int)) { (void)id; (void)fn; }
 
 static size_t page, old_size, requested;
-static int calls, map_calls, injected_error, injected_map_error, last_prot;
+static int calls, map_calls, injected_error, injected_map_error, last_prot, in_request;
 static volatile sig_atomic_t abort_validated;
 static void *last_addr;
 static size_t last_size;
@@ -60,6 +63,7 @@ static uint64_t regs[31];
 static const uint64_t sentinel = 0xabcdef1234567890ull;
 
 static int heap_mprotect(void *addr, size_t size, int prot) {
+    if (!in_request) return mprotect(addr, size, prot);
     calls++; last_addr = addr; last_size = size; last_prot = prot;
     // The production state must not be published before the host operation.
     assert(g_heap_cur == old_size && regs[0] == sentinel && regs[1] == requested);
@@ -95,7 +99,9 @@ static _Noreturn void heap_abort(void) {
 static void request(size_t size) {
     old_size = g_heap_cur; requested = size; calls = map_calls = 0;
     memset(regs, 0, sizeof regs); regs[0] = sentinel; regs[1] = size;
+    in_request = 1;
     assert(svc_dispatch(0x01, regs, 0) == 0);
+    in_request = 0;
 }
 static void success(size_t size) {
     injected_error = 0;

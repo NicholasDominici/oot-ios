@@ -39,7 +39,7 @@ def strip_binary(path: str) -> int:
                 _, s_size, s_offset, *_ = struct.unpack_from("<QQIIIIIIII", data, soff + 32)
                 soff += 80
                 if s_segname == "__TEXT" and sectname.startswith("__dm") and (
-                    sectname.endswith("x0") or sectname.endswith("x1")
+                    sectname.endswith(("x0", "x1"))
                 ):
                     sec_patched = 0
                     for pos in range(s_offset, s_offset + s_size, 4):

@@ -47,7 +47,8 @@ module_t *g_mod;
 int g_nmod;
 uint64_t g_t0_ns;
 __thread _Atomic int dm_host_work;
-pthread_key_t g_key18;
+pthread_key_t g_key18, g_keytls, g_keytlr;
+__attribute__((noreturn)) void dm_ctx_restore(const dm_cpu_ctx_t *ctx) { (void)ctx; abort(); }
 void crash_thread_init(void) {}
 void guest_thread_init(void) {}
 void guest_thread_set_handle(uint32_t handle) { (void)handle; }

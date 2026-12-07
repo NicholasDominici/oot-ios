@@ -27,6 +27,17 @@ void mtl_ss_invalidate_after_restore(void) { g_invalidated++; }
 void own_ss_enum_live_textures(void (*cb)(id<MTLTexture> tex, void *ctx), void *ctx) {
     for (id<MTLTexture> t in g_live_texs) cb(t, ctx);
 }
+void own_ss_enum_live_textures_ex(void (*cb)(id<MTLTexture> tex, const void *alias_key_bytes, size_t alias_key_len, uint64_t serial, void *ctx), void *ctx) {
+    uint64_t serial = 1;
+    for (id<MTLTexture> t in g_live_texs) cb(t, NULL, 0, serial++, ctx);
+}
+id<MTLTexture> mtl_ss_ensure_vram_tex(const void *ak_bytes, size_t ak_len, uint64_t serial) { (void)ak_bytes; (void)ak_len; (void)serial; return nil; }
+int mtl_ss_save_registries(uint8_t **buf_out, size_t *len_out) { if (buf_out) *buf_out = NULL; if (len_out) *len_out = 0; return 1; }
+int mtl_ss_restore_registries(const uint8_t *buf, size_t len, int is_cold_boot) { (void)buf; (void)len; (void)is_cold_boot; return 1; }
+int dm_nvn_hle_ss_save(uint8_t **buf_out, size_t *len_out) { if (buf_out) *buf_out = NULL; if (len_out) *len_out = 0; return 1; }
+int dm_nvn_hle_ss_restore(const uint8_t *buf, size_t len, uint64_t saved_img_lo, uint64_t saved_img_hi, int64_t img_delta) { (void)buf; (void)len; (void)saved_img_lo; (void)saved_img_hi; (void)img_delta; return 1; }
+void mtl_ss_capture_preload_frame(id<MTLTexture> src, const int crop[4]) { (void)src; (void)crop; }
+void mtl_ss_trigger_load_ripple(void) {}
 extern void mtl_ss_note_present_tex(id<MTLTexture> tex, const int crop[4]);
 
 static void upload_rgba8(id<MTLTexture> tex, const uint8_t *px, NSUInteger w, NSUInteger h) {
@@ -112,7 +123,7 @@ int main(void) {
 
         // 4. Restore GPU VRAM snapshot and verify 100% pixel-exact match to Pattern A!
         g_invalidated = 0;
-        assert(dm_nvn_ss_restore(snap) == 1);
+        assert(dm_nvn_ss_restore(snap, 0, 0, 0, 0) == 1);
         assert(g_invalidated == 1);
         readback_rgba8(rt, read, W, H);
         assert(memcmp(read, patA, W * H * 4) == 0);

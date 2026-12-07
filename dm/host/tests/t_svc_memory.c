@@ -3,6 +3,7 @@
 #include "../dm.h"
 #include <assert.h>
 #include <errno.h>
+#include <mach/mach.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <sys/mman.h>
@@ -11,6 +12,7 @@
 
 static int memory_mprotect(void *addr, size_t size, int prot);
 static void *memory_mmap(void *addr, size_t size, int prot, int flags, int fd, off_t offset);
+static kern_return_t memory_vm_allocate(vm_map_t task, vm_address_t *addr, vm_size_t size, int flags);
 static int memory_pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*entry)(void *), void *arg);
 static _Noreturn void memory_abort(void);
 static int memory_getpagesize(void) {
@@ -24,11 +26,13 @@ static int memory_getpagesize(void) {
 #define getpagesize memory_getpagesize
 #define mprotect memory_mprotect
 #define mmap memory_mmap
+#define vm_allocate memory_vm_allocate
 #define pthread_create memory_pthread_create
 #define abort memory_abort
 #include "../hle_svc.c"
 #undef abort
 #undef pthread_create
+#undef vm_allocate
 #undef mprotect
 #undef mmap
 #undef getpagesize
@@ -62,6 +66,12 @@ int hle_get_transfer_memory(uint32_t handle, hle_transfer_memory *memory) {
     return 1;
 }
 void dm_backtrace(uint64_t fp) { (void)fp; }
+void *dm_tls_user_exc_addr(void) { return NULL; }
+void dm_tls_arena_range(uintptr_t *base, size_t *committed_bytes) {
+    if (base) *base = 0;
+    if (committed_bytes) *committed_bytes = 0;
+}
+void dm_tls_detach_host_thread(void) {}
 // No exlaunch plugin in this fixture (hle_exl.c): no stand-in rtld, and no module code a MapProcessMemory view could be made of
 const uint32_t dm_exl_process_handle = 0xFFFF8001u;
 int dm_exl_rtld_query(uint64_t addr, uint64_t *base, uint64_t *size, uint64_t *state, uint64_t *perm) { (void)addr; (void)base; (void)size; (void)state; (void)perm; return 0; }
@@ -138,6 +148,10 @@ static int memory_mprotect(void *addr, size_t size, int prot) {
 static void *memory_mmap(void *addr, size_t size, int prot, int flags, int fd, off_t offset) {
     if (fail_mmap || (mmap_size_limit && size > mmap_size_limit)) { errno = ENOMEM; return MAP_FAILED; }
     return mmap(addr, size, prot, flags, fd, offset);
+}
+static kern_return_t memory_vm_allocate(vm_map_t task, vm_address_t *addr, vm_size_t size, int flags) {
+    if (fail_mmap || (mmap_size_limit && size > mmap_size_limit)) return KERN_NO_SPACE;
+    return vm_allocate(task, addr, size, flags);
 }
 static _Noreturn void memory_abort(void) {
     // Only the production fatal path reaches this wrapper; assertion failures

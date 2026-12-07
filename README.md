@@ -1,5 +1,7 @@
 # The Legend of Zelda: Ocarina of Time for iPhone, iPad and Mac
 
+[![tests](https://github.com/NicholasDominici/oot-ios/actions/workflows/tests.yml/badge.svg)](https://github.com/NicholasDominici/oot-ios/actions/workflows/tests.yml)
+
 Native Apple Silicon port tooling for **The Legend of Zelda: Ocarina of Time** (`0400486024DEC000`, Switch 2 update `1.1.1` / `v131072`), with Metal graphics, taller-screen aspect support (iPad, iPhone Duo, 16:10, 3:2), physical controller support, and an iPhone Duo DS-mode touch gamepad with themed skins.
 
 It is not an emulator: the game's ARM64 code runs directly on Apple Silicon, with Switch 2 services implemented by the host and NVN2 graphics translated to Metal. No JIT or jailbreak is required.
@@ -17,51 +19,62 @@ Built on **[seedds/nxnative](https://github.com/seedds/nxnative)** (snapshot `39
 - **Taller-screen aspect adaptation (`DM_SCREEN_ASPECT`)**:
   - Vert+ 3D perspective expansion with corner-anchored HUD widgets, unstretched pause/option menus, full-screen capture backdrops, and properly letterboxed 16:9 title/opening movies for iPad (`4:3`), iPhone Duo (`1.43:1`), `3:2`, and `16:10` screens
 - **iPhone Duo DS-mode gamepad & themed skin**:
-  - Half-folded and portrait DS-mode layout (`UIHingeInteraction`) placing the game screen on top and touch controls on the bottom half
+  - Half-folded and portrait DS-mode layout (`UIHingeInteraction`) placing the game screen on top and edge-aligned touch controls on the bottom half
   - Generic DS-mode skin renderer (`DmDSSkin.m`) that fetches and caches the Ocarina of Time tapestry skin pack from `https://skins.venivci.com` with strong `ETag` caching and built-in offline vector fallback
-  - `+17%` anchored dynamic left stick and right-half camera swipe
+  - Anchored dynamic left stick and right-half camera swipe matching unfolded vertical edges
   - Duo inner-display gyro (`deviceMotionBody`) and Switch 2 / PlayStation / Xbox / MFi physical controller & keyboard support
 - **Save States**:
-  - Minimal floating screenshot strip anchored along the bottom of the live game: tap any screenshot to resume, tap `+` to save, press and hold to overwrite or delete, or tap the game above to dismiss
-  - Full gamepad navigation: press `ZL + ZR + Minus` on any controller to toggle the strip (gameplay input is locked while open), D-pad / Left Stick to focus cards, `A` to resume or save, hold `A` (or press `X`/`Y`) for Overwrite/Delete, `B` to dismiss
-  - Full Stop-the-World snapshot and in-place LZ4-compressed restore of all guest ARM64 thread contexts, resident memory (preserving zero-copy Metal pools), Horizon kernel wait objects, monotonic guest clock, Metal render-target/GPU-writable VRAM textures, and APFS zero-copy (`clonefile`) `Documents/save` state
+  - Frosted-glass bottom dock over the live game (anchored to the top display in iPhone Duo DS Mode) with `Slot N` pills, gliding cyan-white focus ring, and a Siri-style liquid-refraction GPU load ripple: tap a slot to load, tap `+` to save, press and hold (or press `Y`) to overwrite/delete, or tap the game above to dismiss
+  - Full gamepad navigation: press `ZL + ZR + Minus` on any controller to toggle the dock (gameplay input is locked while open), D-pad / Left Stick to focus cards, `A` to load or save, `X` to quick-save, `Y` or hold `A` for Overwrite/Delete, `B` to dismiss
+  - Full Stop-the-World snapshot and cold-boot + in-session LZ4-compressed restore of all guest ARM64 thread contexts, resident memory, Horizon kernel wait objects, monotonic guest clock, Metal render-target/GPU-writable VRAM textures, and APFS zero-copy (`clonefile`) `Documents/save` state
   - Accessible from the in-game menu on iPhone/iPad/Duo (`Save States`), the `States` menu on macOS (`⌘⇧L`), or `ZL + ZR + Minus` on any controller
-  - Note: instant full-state resume currently operates within the running session (thumbnails, slot metadata, and APFS save snapshots persist on disk across launches; cold-boot cross-launch full-memory resume is planned as a follow-up)
-- **iCloud Drive save sync** and **local Files/Finder saves** (`Documents/save`)
+- **iCloud Drive save sync** (works with Free Apple IDs via Files/iCloud Drive folder bookmarks) and **local Files/Finder saves** (`Documents/save`)
 
 ## Requirements
 
-- **Mac:** Apple Silicon, macOS 26.6 or later, [Xcode 27.2](https://developer.apple.com/download/all/?q=Xcode%2027.2) with the Metal toolchain and iOS platform, Homebrew, and arm64 Python 3.12+
+- **Mac:** Apple Silicon, macOS 26.6 or later, [Xcode](https://developer.apple.com/download/all/?q=Xcode%2027.2) 27.2 with the Metal toolchain and iOS platform, Homebrew, and arm64 Python 3.12+
 - **iPhone / iPhone Duo:** A17 Pro or later, iOS 26 or later (iOS 27+ for Duo hinge/display APIs)
 - **iPad:** M1 or later, iPadOS 26 or later
 - **Game files:** Your own `0400486024DEC000` (`v131072` / 1.1.1) [NUP](https://github.com/a55uka/nup) file or dump folder (no `prod.keys` required for Switch 2 NUP/dump inputs)
 
-## Build and install
+## How to play
 
-**1. Install tools (once):**
+**1. Install tools (once, using Xcode 27.2):**
 
 ```sh
 sudo xcode-select -s /Applications/Xcode.app
 xcodebuild -downloadComponent MetalToolchain
+git clone https://github.com/NicholasDominici/oot-ios.git && cd oot-ios
 brew install xcodegen zstd glslang
 python3 -m pip install lz4 "capstone>=5,<6" fonttools nsz zbic "backports.zstd; python_version < '3.14'"
 ```
 
-**2. Build for iOS / iPadOS / iPhone Duo:**
+**2. Build an unsigned IPA for iOS / iPadOS / iPhone Duo:**
 
 ```sh
 python3 scripts/build_ipa_from_nsp.py "/path/to/The Legend of Zelda Ocarina of Time [0400486024DEC000][v131072].nup"
 ```
 
-Add `--prepare-xcode` to open and sign/install directly from Xcode (recommended for large IPAs and **Increased Memory Limit**), or `--romfs separate` to transfer RomFS separately over USB.
+**3. Install on your iPhone or iPad:**
 
-**3. Build for macOS (optional):**
+- **AltStore, SideStore, Sideloadly, or LiveContainer (Recommended):**
+  The generated unsigned `.ipa` embeds `com.apple.developer.kernel.increased-memory-limit` in its Mach-O executable's ad-hoc signature, has Files app sharing enabled, and requires **no JIT or jailbreak**.
+  - Drag the `.ipa` into **[Sideloadly](https://sideloadly.io/)** over USB, or import it into **[AltStore](https://altstore.io/)**, **[SideStore](https://sidestore.io/)**, or **[LiveContainer](https://github.com/LiveContainer/LiveContainer)**.
+  - **Slim IPA for fast AltStore / SideStore Wi-Fi sideloading:** pass `--romfs separate` to step 2 to build a small IPA without the multi-GB game archive, sideload it, and copy the companion `romfs.img` into the app's folder in the iOS **Files** app (or Finder over USB).
+  - Works with both Free Apple IDs (local saves + iCloud Drive folder sync) and Paid Apple Developer accounts (preserves Increased Memory Limit for maximum memory headroom).
+- **Direct Xcode signing & USB install:** pass `--prepare-xcode` to step 2 to open and sign/install straight from Xcode.
+
+**4. Build for macOS (optional):**
 
 ```sh
 python3 scripts/build_ipa_from_nsp.py "/path/to/The Legend of Zelda Ocarina of Time [0400486024DEC000][v131072].nup" --platform mac-app
 ```
 
 For full runtime options, controls, saves, and troubleshooting, see [Playing](docs/playing.md), [Settings](docs/settings.md), the [Ocarina of Time technical notes](dm/games/0400486024DEC000/README.md), and the [preserved upstream nxnative README](README.upstream.md).
+
+## Community front ends
+
+For a GUI alternative to the CLI, see the minimal bundled macOS app in [`gui/`](gui/README.md) or the upstream [nxnative community front ends](README.upstream.md#community-front-ends).
 
 ## Credits and license
 
