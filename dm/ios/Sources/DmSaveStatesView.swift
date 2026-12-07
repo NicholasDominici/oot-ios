@@ -46,6 +46,12 @@ private struct SaveSlotModel: Identifiable, Equatable {
     }
 }
 
+private final class SaveStatesHitRegion {
+    var dockFrame: CGRect = .zero
+    var actionPillFrame: CGRect = .zero
+    var gameViewport: CGRect = .zero
+}
+
 private final class SaveStatesStore: ObservableObject {
     @Published var slots: [SaveSlotModel] = []
     @Published var busySlot: Int? = nil
@@ -126,8 +132,9 @@ private final class SaveStatesStore: ObservableObject {
     }
 
     func startGamepad(initialFocus: Bool, dismiss: @escaping () -> Void) {
+        _ = initialFocus
         self.dismissAction = dismiss
-        if initialFocus && !displayItems.isEmpty {
+        if !displayItems.isEmpty {
             self.focusIndex = 0
         }
         dm_ss_input_hold(1)
@@ -723,11 +730,13 @@ struct DmSaveStatesView: View {
     @State private var appeared = false
     let gameTitle: String
     let openedByGamepad: Bool
+    fileprivate let hitRegion: SaveStatesHitRegion
     let dismiss: () -> Void
 
-    init(gameTitle: String, openedByGamepad: Bool = false, dismiss: @escaping () -> Void) {
+    fileprivate init(gameTitle: String, openedByGamepad: Bool = false, hitRegion: SaveStatesHitRegion = SaveStatesHitRegion(), dismiss: @escaping () -> Void) {
         self.gameTitle = gameTitle
         self.openedByGamepad = openedByGamepad
+        self.hitRegion = hitRegion
         self.dismiss = dismiss
     }
 
@@ -767,12 +776,23 @@ struct DmSaveStatesView: View {
             let dockBottom = min(gameRect.maxY - 12, safeBottomLimit)
             let dockCenterX = gameRect.midX
             let dockY = max(gameRect.minY + 8, dockBottom - dockH)
+            let dockRect = CGRect(x: dockCenterX - dockW / 2, y: dockY, width: dockW, height: dockH)
+            let pillRect: CGRect = store.actionSlotId != nil
+                ? CGRect(x: dockCenterX - 130, y: max(gameRect.minY + 4, dockY - 54), width: 260, height: 48)
+                : .zero
+            let _ = {
+                hitRegion.gameViewport = gameRect
+                hitRegion.dockFrame = dockRect
+                hitRegion.actionPillFrame = pillRect
+            }()
             let showGamepadHints = (store.focusIndex != nil || openedByGamepad || store.actionSlotId != nil)
 
             ZStack(alignment: .topLeading) {
-                // Tap anywhere outside the floating dock to dismiss
+                // Tap anywhere inside the live game viewport outside the floating dock to dismiss
+                // (never covers the bottom-half DS Mode touch gamepad)
                 Color.black.opacity(0.001)
-                    .ignoresSafeArea()
+                    .frame(width: gameRect.width, height: gameRect.height)
+                    .position(x: gameRect.midX, y: gameRect.midY)
                     .onTapGesture {
                         if store.actionSlotId != nil {
                             withAnimation(.easeOut(duration: 0.14)) { store.actionSlotId = nil }
@@ -946,8 +966,8 @@ struct DmSaveStatesView: View {
                 .offset(y: appeared ? 0 : 32)
                 .opacity(appeared ? 1.0 : 0.0)
             }
-            .ignoresSafeArea()
         }
+        .ignoresSafeArea()
         .onAppear {
             store.reload()
             store.startGamepad(initialFocus: openedByGamepad, dismiss: dismiss)
@@ -964,21 +984,110 @@ struct DmSaveStatesView: View {
     }
 }
 
-private weak var g_ss_presented_vc: UIViewController?
+private final class SaveStatesPassthroughView: UIView {
+    let hitRegion: SaveStatesHitRegion
+
+    init(hitRegion: SaveStatesHitRegion) {
+        self.hitRegion = hitRegion
+        super.init(frame: .zero)
+        self.backgroundColor = .clear
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        if hitRegion.dockFrame.contains(point) {
+            return super.hitTest(point, with: event)
+        }
+        if !hitRegion.actionPillFrame.isEmpty && hitRegion.actionPillFrame.contains(point) {
+            return super.hitTest(point, with: event)
+        }
+        let gameRect = (hitRegion.gameViewport.width > 40 && hitRegion.gameViewport.height > 40)
+            ? hitRegion.gameViewport
+            : bounds
+        let isSplitDSMode = gameRect.maxY < bounds.height - 60.0
+        if isSplitDSMode {
+            if point.y >= gameRect.maxY { return nil }
+        } else {
+            let inTouchSideBand = (point.y >= bounds.height * 0.36) &&
+                                  (point.x < bounds.width * 0.26 || point.x > bounds.width * 0.74)
+            if inTouchSideBand { return nil }
+        }
+        return super.hitTest(point, with: event)
+    }
+}
+
+private final class SaveStatesContainerController: UIViewController {
+    private let hitRegion = SaveStatesHitRegion()
+    private var hosting: UIHostingController<DmSaveStatesView>?
+    private let gameTitle: String
+    private let openedByGamepad: Bool
+    private var dismissing = false
+
+    init(gameTitle: String, openedByGamepad: Bool) {
+        self.gameTitle = gameTitle
+        self.openedByGamepad = openedByGamepad
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func loadView() {
+        self.view = SaveStatesPassthroughView(hitRegion: hitRegion)
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        let root = DmSaveStatesView(gameTitle: gameTitle, openedByGamepad: openedByGamepad, hitRegion: hitRegion) { [weak self] in
+            self?.dismissOverlay()
+        }
+        let host = UIHostingController(rootView: root)
+        host.safeAreaRegions = []
+        host.view.backgroundColor = .clear
+        host.view.frame = view.bounds
+        host.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        addChild(host)
+        view.addSubview(host.view)
+        host.didMove(toParent: self)
+        self.hosting = host
+    }
+
+    func present(in parent: UIViewController) {
+        guard self.parent == nil else { return }
+        parent.addChild(self)
+        view.frame = parent.view.bounds
+        view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        parent.view.addSubview(view)
+        didMove(toParent: parent)
+    }
+
+    func dismissOverlay() {
+        guard !dismissing else { return }
+        dismissing = true
+        UIView.animate(withDuration: 0.16, delay: 0, options: .curveEaseIn, animations: {
+            self.view.alpha = 0.0
+        }, completion: { _ in
+            if self.parent != nil {
+                self.willMove(toParent: nil)
+                self.view.removeFromSuperview()
+                self.removeFromParent()
+            } else if self.presentingViewController != nil {
+                self.dismiss(animated: false)
+            }
+        })
+    }
+}
+
+private weak var g_ss_presented_vc: SaveStatesContainerController?
 
 private func presentSaveStates(on vc: UIViewController, title: String, byGamepad: Bool) {
     if vc.presentedViewController != nil { return }
-    weak var presentedRef: UIViewController?
-    let root = DmSaveStatesView(gameTitle: title, openedByGamepad: byGamepad) {
-        presentedRef?.dismiss(animated: true)
-    }
-    let hosting = UIHostingController(rootView: root)
-    hosting.modalPresentationStyle = .overFullScreen
-    hosting.modalTransitionStyle = .crossDissolve
-    hosting.view.backgroundColor = .clear
-    presentedRef = hosting
-    g_ss_presented_vc = hosting
-    vc.present(hosting, animated: true)
+    if let existing = g_ss_presented_vc, existing.parent != nil || existing.presentingViewController != nil { return }
+    let container = SaveStatesContainerController(gameTitle: title, openedByGamepad: byGamepad)
+    g_ss_presented_vc = container
+    container.present(in: vc)
 }
 
 @_cdecl("dm_savestates_present_vc")
@@ -995,9 +1104,9 @@ public func dmSaveStatesToggleVC(_ hostVC: UnsafeMutableRawPointer, _ titlePtr: 
     let vc = Unmanaged<UIViewController>.fromOpaque(hostVC).takeUnretainedValue()
     let title = titlePtr.map { String(cString: $0) } ?? "Save States"
     DispatchQueue.main.async {
-        if let active = g_ss_presented_vc, active.presentingViewController != nil {
-            active.dismiss(animated: true)
+        if let active = g_ss_presented_vc, active.parent != nil || active.presentingViewController != nil {
             g_ss_presented_vc = nil
+            active.dismissOverlay()
         } else {
             presentSaveStates(on: vc, title: title, byGamepad: true)
         }
